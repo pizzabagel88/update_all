@@ -31,8 +31,9 @@ param(
 $script:ScriptVersion = '3.2.0'
 $ErrorActionPreference = 'Continue'
 $script:StartTime = Get-Date
-$script:LogRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\logs'
-$script:SnapshotRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\snapshots'
+$script:ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:LogRoot = Join-Path $script:ScriptDir 'logs'
+$script:SnapshotRoot = Join-Path $script:ScriptDir 'snapshots'
 $script:SectionResults = New-Object System.Collections.Generic.List[object]
 $script:Capabilities = @{}
 $script:Context = @{
@@ -53,7 +54,9 @@ $script:LogFile = Join-Path $script:LogRoot ('update-log-' + $script:RunStamp + 
 
 try {
     Start-Transcript -Path $script:LogFile -Force | Out-Null
-} catch {}
+} catch {
+    Write-Warn ('Transcript logging unavailable: ' + $_.Exception.Message)
+}
 
 function Write-BlankLine {
     Write-Host ''
@@ -122,18 +125,36 @@ function Invoke-ExternalCommand {
         [string[]]$Arguments,
         [string]$SuccessMessage,
         [string]$FailurePrefix,
-        [switch]$AllowNonZero
+        [switch]$AllowNonZero,
+        [int]$TimeoutSeconds = 0
     )
 
     try {
-        & $FilePath @Arguments
-        $exitCode = $LASTEXITCODE
+        $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -NoNewWindow -PassThru
+
+        if ($TimeoutSeconds -gt 0) {
+            $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not $process.HasExited) {
+                if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                    Write-Err ($FailurePrefix + ' timed out after ' + $TimeoutSeconds + ' seconds')
+                    return [pscustomobject]@{ Success = $false; ExitCode = $null; Timeout = $true }
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            $stopwatch.Stop()
+        } else {
+            $process.WaitForExit()
+        }
+
+        $exitCode = $process.ExitCode
 
         if ($AllowNonZero -or $exitCode -eq 0) {
             if ($SuccessMessage) { Write-Ok $SuccessMessage }
             return [pscustomobject]@{
                 Success  = $true
                 ExitCode = $exitCode
+                Timeout  = $false
             }
         }
 
@@ -141,14 +162,39 @@ function Invoke-ExternalCommand {
         return [pscustomobject]@{
             Success  = $false
             ExitCode = $exitCode
+            Timeout  = $false
         }
     } catch {
         Write-Err ($FailurePrefix + ' ' + $_)
         return [pscustomobject]@{
             Success  = $false
             ExitCode = $null
+            Timeout  = $false
         }
     }
+}
+
+function Invoke-WebRequestWithRetry {
+    param(
+        [string]$Uri,
+        [int]$MaxRetries = 3,
+        [int]$RetryDelaySeconds = 5,
+        [int]$TimeoutSec = 20
+    )
+
+    $lastError = $null
+    for ($i = 1; $i -le $MaxRetries; $i++) {
+        try {
+            return Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+        } catch {
+            $lastError = $_
+            if ($i -lt $MaxRetries) {
+                Write-Host "  Retry $i/$MaxRetries for $Uri..." -ForegroundColor Gray
+                Start-Sleep -Seconds $RetryDelaySeconds
+            }
+        }
+    }
+    throw $lastError
 }
 
 function Invoke-IfCommandExists {
@@ -224,7 +270,6 @@ function Should-RunPhase {
         'Fast'    { return ($Phase -in @('Core','Packages','Tools','Snapshots')) }
         'Full'    { return ($Phase -in @('Core','Packages','Tools','Windows','Snapshots')) }
         'Drivers' { return ($Phase -in @('Drivers','Snapshots','Core')) }
-        default   { return $true }
     }
 }
 
@@ -418,10 +463,10 @@ function Update-WingetPackages {
     $actions = New-Object System.Collections.Generic.List[object]
 
     $commandPresent = Invoke-IfCommandExists -CommandName 'winget' -MissingMessage 'winget not found (skipped)' -Action {
-        $r1 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('source','update') -SuccessMessage 'winget sources updated' -FailurePrefix 'winget source update failed:'
+        $r1 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('source','update') -SuccessMessage 'winget sources updated' -FailurePrefix 'winget source update failed:' -TimeoutSeconds 300
         $actions.Add([pscustomobject]@{ Name='source update'; Success=$r1.Success; ExitCode=$r1.ExitCode }) | Out-Null
 
-        $r2 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','Microsoft.AppInstaller','--accept-source-agreements','--accept-package-agreements') -SuccessMessage 'winget/App Installer update attempted' -FailurePrefix 'winget self-update failed:' -AllowNonZero
+        $r2 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','Microsoft.AppInstaller','--accept-source-agreements','--accept-package-agreements') -SuccessMessage 'winget/App Installer update attempted' -FailurePrefix 'winget self-update failed:' -AllowNonZero -TimeoutSeconds 300
         $actions.Add([pscustomobject]@{ Name='App Installer upgrade'; Success=$r2.Success; ExitCode=$r2.ExitCode }) | Out-Null
 
         Write-Host '  Checking for available package upgrades...' -ForegroundColor Gray
@@ -445,7 +490,7 @@ function Update-WingetPackages {
 
         Write-BlankLine
 
-        $r3 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','--all','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent') -SuccessMessage 'winget package updates completed' -FailurePrefix 'winget package update failed:'
+        $r3 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','--all','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent') -SuccessMessage 'winget package updates completed' -FailurePrefix 'winget package update failed:' -TimeoutSeconds 1800
         $actions.Add([pscustomobject]@{ Name='upgrade all'; Success=$r3.Success; ExitCode=$r3.ExitCode }) | Out-Null
     }
 
@@ -1084,7 +1129,7 @@ function Get-LatestASRockBiosInfo {
 
     try {
         $url = 'https://www.asrock.com/support/index.asp?cat=BIOS'
-        $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20
+        $response = Invoke-WebRequestWithRetry -Uri $url -TimeoutSec 20
         $content = $response.Content
         if (-not $content) { return $null }
 
@@ -1116,7 +1161,7 @@ function Get-NvidiaLatestDriverVersion {
     }
 
     try {
-        $driversPage = Invoke-WebRequest -Uri 'https://www.nvidia.com/en-us/drivers/' -UseBasicParsing -TimeoutSec 20
+        $driversPage = Invoke-WebRequestWithRetry -Uri 'https://www.nvidia.com/en-us/drivers/' -TimeoutSec 20
         $content = $driversPage.Content
         if (-not $content) { return $null }
 
@@ -1194,7 +1239,7 @@ function Check-BIOS {
 
         Write-Host '  Checking flashmyboard.com for latest BIOS version...' -ForegroundColor Gray
         try {
-            $response = Invoke-WebRequest -Uri $flashMyBoardUrl -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+            $response = Invoke-WebRequestWithRetry -Uri $flashMyBoardUrl -TimeoutSec 30
             $content = $response.Content
 
             # Try to extract BIOS version from the page - look for common patterns
@@ -1474,10 +1519,8 @@ function Update-DefenderSignatures {
             Write-Ok 'Windows Defender signatures updated'
             Add-SectionResult -Name 'Defender Signatures' -Status 'Success' -Details 'Signatures updated successfully'
         } elseif ($LASTEXITCODE -eq 2) {
-            Write-Warn 'Windows Defender signature update encountered a network error (exit code 2)'
-            Write-Host '  This is often a transient issue with Windows Update servers.' -ForegroundColor Gray
-            Write-Host '  Signatures may still be reasonably current.' -ForegroundColor Gray
-            Add-SectionResult -Name 'Defender Signatures' -Status 'ExpectedLimit' -Details 'Network error with Windows Update servers (exit code 2)'
+            Write-Err 'Windows Defender signature update failed due to a network error (exit code 2)'
+            Add-SectionResult -Name 'Defender Signatures' -Status 'Failed' -Details 'Network error with Windows Update servers (exit code 2)'
         } else {
             Write-Err ('Windows Defender signature update failed (exit code ' + $LASTEXITCODE + ')')
             Add-SectionResult -Name 'Defender Signatures' -Status 'Failed' -Details ('Exit code: ' + $LASTEXITCODE)
@@ -1594,10 +1637,10 @@ function Update-Apt {
                             } else {
                                 Write-Err ('apt upgrade failed (exit code ' + $LASTEXITCODE + ')')
                             }
-                        } else {
-                            Write-Err ('apt update failed (exit code ' + $LASTEXITCODE + ')')
+                            } else {
+                                Write-Err ('apt update failed (exit code ' + $LASTEXITCODE + ')')
+                            }
                         }
-                        break
                     }
                 }
             }
