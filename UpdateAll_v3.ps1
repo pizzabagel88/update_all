@@ -158,7 +158,32 @@ function Invoke-IfCommandExists {
         [string]$MissingMessage
     )
 
+    $commandExists = $false
     if ($script:Capabilities.ContainsKey($CommandName) -and $script:Capabilities[$CommandName]) {
+        $commandExists = $true
+    } else {
+        # Fallback: try to detect the command directly if capabilities map says it doesn't exist
+        # This handles cases where the command might be available but not detected during preflight
+        if ($CommandName -eq 'winget') {
+            try {
+                $null = & winget --version 2>$null
+                $commandExists = ($LASTEXITCODE -eq 0)
+            } catch {
+                $commandExists = $false
+            }
+        } elseif ($CommandName -eq 'ollama') {
+            try {
+                $null = & ollama --version 2>$null
+                $commandExists = ($LASTEXITCODE -eq 0)
+            } catch {
+                $commandExists = $false
+            }
+        } else {
+            $commandExists = [bool](Get-Command $CommandName -ErrorAction SilentlyContinue)
+        }
+    }
+
+    if ($commandExists) {
         & $Action
         return $true
     } else {
