@@ -304,24 +304,19 @@ function Initialize-Capabilities {
             try {
                 $null = & winget --version 2>$null
                 $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
-                Write-Host "    $cmd detected via direct invocation: $($script:Capabilities[$cmd])" -ForegroundColor DarkGray
             } catch {
                 $script:Capabilities[$cmd] = $false
-                Write-Host "    $cmd detection failed with exception: $_" -ForegroundColor DarkGray
             }
         } elseif ($cmd -eq 'ollama') {
             # Special handling for ollama which may not be in PATH initially
             try {
                 $null = & ollama --version 2>$null
                 $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
-                Write-Host "    $cmd detected via direct invocation: $($script:Capabilities[$cmd])" -ForegroundColor DarkGray
             } catch {
                 $script:Capabilities[$cmd] = $false
-                Write-Host "    $cmd detection failed with exception: $_" -ForegroundColor DarkGray
             }
         } else {
             $script:Capabilities[$cmd] = [bool](Get-Command $cmd -ErrorAction SilentlyContinue)
-            Write-Host "    $cmd detected via Get-Command: $($script:Capabilities[$cmd])" -ForegroundColor DarkGray
         }
     }
 
