@@ -28,7 +28,7 @@ param(
     [int]$LogRetentionDays = 30
 )
 
-$script:ScriptVersion = '3.2.0'
+$script:ScriptVersion = '4.0.0'
 $ErrorActionPreference = 'Continue'
 $script:StartTime = Get-Date
 $script:LogRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\logs'
@@ -274,7 +274,25 @@ function Initialize-Capabilities {
 
     Write-Host '  Checking for installed commands...' -ForegroundColor Gray
     foreach ($cmd in @('winget','python','choco','scoop','npm','pnpm','yarn','dotnet','cargo','poetry','uv','wsl','ollama')) {
-        $script:Capabilities[$cmd] = [bool](Get-Command $cmd -ErrorAction SilentlyContinue)
+        # Special handling for winget which may not be in PATH initially
+        if ($cmd -eq 'winget') {
+            try {
+                $null = & winget --version 2>$null
+                $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
+            } catch {
+                $script:Capabilities[$cmd] = $false
+            }
+        } elseif ($cmd -eq 'ollama') {
+            # Special handling for ollama which may not be in PATH initially
+            try {
+                $null = & ollama --version 2>$null
+                $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
+            } catch {
+                $script:Capabilities[$cmd] = $false
+            }
+        } else {
+            $script:Capabilities[$cmd] = [bool](Get-Command $cmd -ErrorAction SilentlyContinue)
+        }
     }
 
     try {
@@ -306,6 +324,7 @@ function Initialize-Capabilities {
     Write-Host ('  AuditOnly: ' + [string]$AuditOnly) -ForegroundColor Gray
     Write-Host ('  PromptForRiskyActions: ' + [string]$PromptForRiskyActions) -ForegroundColor Gray
     Write-Host ('  SkipWebLookup: ' + [string]$SkipWebLookup) -ForegroundColor Gray
+    Write-BlankLine
 
     Add-SectionResult -Name 'Preflight' -Status 'Success' -Details 'Capabilities mapped, retention applied, reboot state checked'
 }
@@ -325,6 +344,7 @@ function Export-InventorySnapshots {
 
     if (-not $SkipInventory) {
         try {
+            Write-BlankLine
             Write-Host '  Collecting system inventory...' -ForegroundColor Gray
             $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
             $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
@@ -348,6 +368,7 @@ function Export-InventorySnapshots {
                 BIOSVersion          = $bios.SMBIOSBIOSVersion
                 BIOSReleaseDate      = $bios.ReleaseDate
                 GPUs                 = ($gpus | Select-Object -ExpandProperty Name) -join '; '
+                DiskDrives           = ((Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -ne 'USB' } | ForEach-Object { $_.Model + ' (' + $_.MediaType + ', ' + [math]::Round($_.Size/1GB) + ' GB, ' + $_.InterfaceType + ')' }) -join '; ')
                 WingetPresent        = $script:Capabilities['winget']
                 PythonPresent        = $script:Capabilities['python']
                 DotnetPresent        = $script:Capabilities['dotnet']
@@ -940,7 +961,8 @@ function Update-VendorUtilities {
         @{ Name='MyASUS'; Paths=@('C:\Program Files (x86)\ASUS\MyASUS\MyASUS.exe'); Args=@(); Match=$null },
         @{ Name='MSI Center'; Paths=@('C:\Program Files (x86)\MSI\One Dragon Center\OneDragonCenter.exe','C:\Program Files\MSI\MSI Center\MSI.CentralServer.exe'); Args=@(); Match=$null },
         @{ Name='Gigabyte Control Center'; Paths=@('C:\Program Files\GIGABYTE\Control Center\GCC.exe'); Args=@(); Match=$null },
-        @{ Name='Samsung Magician'; Paths=@('C:\Program Files\Samsung\Samsung Magician\SamsungMagician.exe'); Args=@(); Match=$null },
+        @{ Name='TEAMGROUP SSD ToolBox'; Paths=@('C:\Program Files\TEAMGROUP\SSD ToolBox\SSDToolBox.exe','C:\Program Files (x86)\TEAMGROUP\SSD ToolBox\SSDToolBox.exe'); Args=@(); Match=$null },
+        @{ Name='Samsung Magician'; Paths=@('C:\Program Files\Samsung\Samsung Magician\SamsungMagician.exe','C:\Program Files (x86)\Samsung\Samsung Magician\SamsungMagician.exe'); Args=@(); Match=$null },
         @{ Name='Western Digital Dashboard'; Paths=@('C:\Program Files\Western Digital\SSD Dashboard\WD SSD Dashboard.exe'); Args=@(); Match=$null },
         @{ Name='Crucial Storage Executive'; Paths=@('C:\Program Files\Crucial\Crucial Storage Executive\StorageExecutive.exe'); Args=@(); Match=$null },
         @{ Name='Intel Driver and Support Assistant'; Paths=@('C:\Program Files (x86)\Intel\Driver and Support Assistant\DSATray.exe'); Args=@(); Match='Intel|Arc' },
@@ -1249,6 +1271,105 @@ function Check-BIOS {
     }
 }
 
+function Check-SSDFirmware {
+    if (-not (Should-RunPhase 'Drivers')) { return }
+
+    Write-Section '[10a/20] Checking SSD firmware...'
+
+    if ($AuditOnly) {
+        Write-Info 'AuditOnly enabled. Would inspect installed SSDs and check for vendor firmware tools.'
+        Add-SectionResult -Name 'SSD Firmware' -Status 'Audit' -Details 'Would inspect SSD firmware tools'
+        return
+    }
+
+    try {
+        $disks = Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -ne 'USB' -and $_.MediaType -match 'SSD|Fixed' }
+        if (-not $disks) {
+            Write-Warn 'No internal SSDs detected'
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Skipped' -Details 'No internal SSDs detected'
+            return
+        }
+
+        Write-Host ('  Found ' + $disks.Count + ' internal drive(s)') -ForegroundColor Gray
+        $ssdVendors = @{}
+        foreach ($disk in $disks) {
+            $vendor = ($disk.Model -replace '\s+', ' ').Trim()
+            if ($vendor -match '^([A-Za-z]+)') { $vendor = $Matches[1] }
+            Write-Host ('  Drive: ' + $disk.Model + ' (' + $disk.MediaType + ', ' + [math]::Round($disk.Size/1GB) + ' GB, ' + $disk.InterfaceType + ')' ) -ForegroundColor Gray
+        }
+
+        $vendorTools = @{
+            'Samsung' = @{ Name='Samsung Magician'; Paths=@('C:\Program Files\Samsung\Samsung Magician\SamsungMagician.exe','C:\Program Files (x86)\Samsung\Samsung Magician\SamsungMagician.exe'); Url='https://www.samsung.com/semiconductor/minisite/ssd/download/tools/' }
+            'Western Digital' = @{ Name='WD Dashboard'; Paths=@('C:\Program Files\Western Digital\SSD Dashboard\WD SSD Dashboard.exe'); Url='https://www.westerndigital.com/support/product/downloads' }
+            'Crucial' = @{ Name='Crucial Storage Executive'; Paths=@('C:\Program Files\Crucial\Crucial Storage Executive\StorageExecutive.exe'); Url='https://www.crucial.com/support/storage-executive' }
+            'Kingston' = @{ Name='Kingston SSD Manager'; Paths=@('C:\Program Files\Kingston\SSD Manager\SSDManager.exe','C:\Program Files (x86)\Kingston\SSD Manager\SSDManager.exe'); Url='https://www.kingston.com/en/support/technical/ssd-manager' }
+            'SK Hynix' = @{ Name='SK Hynix SSD ToolBox'; Paths=@('C:\Program Files\SK Hynix\SSD ToolBox\SSDToolBox.exe','C:\Program Files (x86)\SK Hynix\SSD ToolBox\SSDToolBox.exe'); Url='https://hynix.com/support/download' }
+            'Intel' = @{ Name='Intel SSD Toolbox'; Paths=@('C:\Program Files\Intel\Intel(R) SSD Toolbox\IntelSSDToolbox.exe','C:\Program Files (x86)\Intel\Intel(R) SSD Toolbox\IntelSSDToolbox.exe'); Url='https://www.intel.com/content/www/us/en/support/detect.html' }
+        }
+
+        $foundTools = 0
+        $launchedTools = 0
+        $missingLinks = @()
+
+        foreach ($disk in $disks) {
+            $model = $disk.Model
+            $vendorKey = $null
+            foreach ($key in $vendorTools.Keys) {
+                $patterns = $key -split '\|'
+                foreach ($pattern in $patterns) {
+                    if ($model -match [regex]::Escape($pattern)) {
+                        $vendorKey = $key
+                        break
+                    }
+                }
+                if ($vendorKey) { break }
+            }
+
+            if (-not $vendorKey) { continue }
+
+            $tool = $vendorTools[$vendorKey]
+            $hit = $tool.Paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            
+            if ($hit) {
+                $foundTools++
+                try {
+                    Write-Host ('  Found ' + $tool.Name + '. Launching...') -ForegroundColor Gray
+                    Start-Process -FilePath $hit -WindowStyle Minimized
+                    Write-Ok ($tool.Name + ' launched')
+                    $launchedTools++
+                } catch {
+                    Write-Err ($tool.Name + ' launch failed: ' + $_)
+                }
+            } else {
+                Write-Host ('  ' + $tool.Name + ' not found. Download: ' + $tool.Url) -ForegroundColor Yellow
+                $missingTools = [pscustomobject]@{ Vendor=$vendorKey; Name=$tool.Name; Url=$tool.Url }
+                $missingLinks += $missingTools
+            }
+        }
+
+        if ($missingLinks.Count -gt 0) {
+            Write-BlankLine
+            Write-Host '  Vendor firmware tools missing:' -ForegroundColor Cyan
+            foreach ($link in $missingLinks) {
+                Write-Host ('    - ' + $link.Name + ': ' + $link.Url) -ForegroundColor Yellow
+            }
+        }
+
+        if ($foundTools -eq 0) {
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Skipped' -Details 'No vendor SSD firmware tools found'
+        } elseif ($launchedTools -eq $foundTools) {
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Success' -Details ($launchedTools.ToString() + '/' + $foundTools + ' vendor tools launched')
+        } elseif ($launchedTools -gt 0) {
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Partial' -Details ($launchedTools.ToString() + '/' + $foundTools + ' vendor tools launched')
+        } else {
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Failed' -Details 'Vendor SSD tools found but none launched'
+        }
+    } catch {
+        Write-Err ('SSD firmware check failed: ' + $_)
+        Add-SectionResult -Name 'SSD Firmware' -Status 'Failed' -Details $_.ToString()
+    }
+}
+
 function Check-GPUDrivers {
     if (-not (Should-RunPhase 'Drivers')) { return }
 
@@ -1505,8 +1626,14 @@ function Update-OllamaModels {
         try {
             Write-Host '  Checking for installed Ollama models...' -ForegroundColor Gray
             Write-Host '  This may take a moment if models are large...' -ForegroundColor Gray
+            
+            $models = @()
+            $modelsOverallSuccess = $false
+            
             $models = & ollama list 2>$null
-            if ($LASTEXITCODE -eq 0 -and $models) {
+            $modelsOverallSuccess = ($LASTEXITCODE -eq 0)
+            
+            if ($modelsOverallSuccess -and $models) {
                 $modelList = @($models | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
                 if ($modelList.Count -gt 0) {
                     Write-Host "  Found $($modelList.Count) Ollama model(s)" -ForegroundColor Cyan
@@ -1712,6 +1839,7 @@ Update-AdditionalPythonTools
 Update-Steam
 Update-VendorUtilities
 Check-BIOS
+Check-SSDFirmware
 Check-GPUDrivers
 Update-MicrosoftStoreApps
 Update-WSLDistros
