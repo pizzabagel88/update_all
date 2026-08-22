@@ -35,6 +35,7 @@ $script:LogRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\logs'
 $script:SnapshotRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\snapshots'
 $script:SectionResults = New-Object System.Collections.Generic.List[object]
 $script:Capabilities = @{}
+$script:CommandPaths = @{}
 $script:Context = @{
     PendingRebootAtStart = $false
     PendingRebootAtEnd   = $false
@@ -54,6 +55,42 @@ $script:LogFile = Join-Path $script:LogRoot ('update-log-' + $script:RunStamp + 
 try {
     Start-Transcript -Path $script:LogFile -Force | Out-Null
 } catch {}
+
+function Find-CommandExecutable {
+    param([string]$CommandName)
+
+    # First try Get-Command
+    $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+
+    # Special handling for winget - search WindowsApps
+    if ($CommandName -eq 'winget') {
+        $wingetPath = Get-ChildItem -Path "C:\Program Files\WindowsApps" -Filter "winget.exe" -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+        if ($wingetPath) {
+            return $wingetPath
+        }
+    }
+
+    # Special handling for ollama - search common locations
+    if ($CommandName -eq 'ollama') {
+        $ollamaPaths = @(
+            "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe",
+            "$env:USERPROFILE\AppData\Local\Programs\Ollama\ollama.exe",
+            "C:\Program Files\Ollama\ollama.exe",
+            "C:\Program Files (x86)\Ollama\ollama.exe"
+        )
+        foreach ($path in $ollamaPaths) {
+            if (Test-Path $path) {
+                return $path
+            }
+        }
+    }
+
+    return $null
+}
 
 function Write-BlankLine {
     Write-Host ''
@@ -161,30 +198,20 @@ function Invoke-IfCommandExists {
     $commandExists = $false
     if ($script:Capabilities.ContainsKey($CommandName) -and $script:Capabilities[$CommandName]) {
         $commandExists = $true
-    } else {
-        # Fallback: try to detect the command directly if capabilities map says it doesn't exist
-        # This handles cases where the command might be available but not detected during preflight
-        if ($CommandName -eq 'winget') {
-            try {
-                $null = & winget --version 2>$null
-                $commandExists = ($LASTEXITCODE -eq 0)
-            } catch {
-                $commandExists = $false
-            }
-        } elseif ($CommandName -eq 'ollama') {
-            try {
-                $null = & ollama --version 2>$null
-                $commandExists = ($LASTEXITCODE -eq 0)
-            } catch {
-                $commandExists = $false
-            }
-        } else {
-            $commandExists = [bool](Get-Command $CommandName -ErrorAction SilentlyContinue)
-        }
     }
 
     if ($commandExists) {
-        & $Action
+        # If we have a stored full path, temporarily add it to PATH for the action
+        $originalPath = $env:PATH
+        if ($script:CommandPaths.ContainsKey($CommandName)) {
+            $cmdDir = Split-Path $script:CommandPaths[$CommandName] -Parent
+            $env:PATH = "$cmdDir;$env:PATH"
+        }
+        try {
+            & $Action
+        } finally {
+            $env:PATH = $originalPath
+        }
         return $true
     } else {
         if ($MissingMessage) {
@@ -299,24 +326,12 @@ function Initialize-Capabilities {
 
     Write-Host '  Checking for installed commands...' -ForegroundColor Gray
     foreach ($cmd in @('winget','python','choco','scoop','npm','pnpm','yarn','dotnet','cargo','poetry','uv','wsl','ollama')) {
-        # Special handling for winget which may not be in PATH initially
-        if ($cmd -eq 'winget') {
-            try {
-                $null = & winget --version 2>$null
-                $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
-            } catch {
-                $script:Capabilities[$cmd] = $false
-            }
-        } elseif ($cmd -eq 'ollama') {
-            # Special handling for ollama which may not be in PATH initially
-            try {
-                $null = & ollama --version 2>$null
-                $script:Capabilities[$cmd] = ($LASTEXITCODE -eq 0)
-            } catch {
-                $script:Capabilities[$cmd] = $false
-            }
+        $cmdPath = Find-CommandExecutable -CommandName $cmd
+        if ($cmdPath) {
+            $script:Capabilities[$cmd] = $true
+            $script:CommandPaths[$cmd] = $cmdPath
         } else {
-            $script:Capabilities[$cmd] = [bool](Get-Command $cmd -ErrorAction SilentlyContinue)
+            $script:Capabilities[$cmd] = $false
         }
     }
 
