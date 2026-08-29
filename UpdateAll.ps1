@@ -1,10 +1,6 @@
 #requires -Version 5.1
 <#
-System Update Script v3.1.1
-Minimal reporting/output bugfix release:
-- Fixes leaked boolean output from helper calls
-- Fixes Python Packages final summary logic
-- Leaves behavior otherwise unchanged from v3.1.0
+System Update Script v4.0.0
 #>
 
 [CmdletBinding()]
@@ -25,10 +21,24 @@ param(
     [switch]$SkipOllama,
     [switch]$SkipApt,
     [switch]$SkipPowerShellHelp,
+    [switch]$SkipHardware,
+    [switch]$InteractiveMenu,
+    [switch]$WhatNeedsUpdating,
+    [switch]$Resume,
+    [ValidateSet('All','Core','Packages','Tools','Windows','Snapshots','Hardware')]
+    [string[]]$Categories = @('All'),
+    [ValidateRange(10,86400)]
+    [int]$CommandTimeoutSeconds = 1800,
+    [ValidateRange(1,10)]
+    [int]$NetworkRetryCount = 3,
+    [switch]$NoPause,
+    [ValidateRange(0,3650)]
     [int]$LogRetentionDays = 30
 )
 
-$script:ScriptVersion = '4.0.0'
+$script:ScriptVersion = '4.1.0'
+$script:OriginalAuditOnly = [bool]$AuditOnly
+if ($WhatNeedsUpdating) { $AuditOnly = $true }
 $ErrorActionPreference = 'Continue'
 $script:StartTime = Get-Date
 $script:LogRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\logs'
@@ -36,25 +46,36 @@ $script:SnapshotRoot = Join-Path $env:USERPROFILE 'Desktop\Updater\snapshots'
 $script:SectionResults = New-Object System.Collections.Generic.List[object]
 $script:Capabilities = @{}
 $script:CommandPaths = @{}
+$script:InventoryCache = $null
+$script:WebResponseCache = @{}
+$script:VersionSnapshots = New-Object System.Collections.Generic.List[object]
+$script:SelectedCategories = @($Categories)
+$script:CompletedSteps = New-Object System.Collections.Generic.List[string]
+$script:StateRoot = Join-Path $env:LOCALAPPDATA 'UpdateAll'
+$script:ResumeFile = Join-Path $script:StateRoot 'resume-state.json'
 $script:Context = @{
     PendingRebootAtStart = $false
     PendingRebootAtEnd   = $false
     IsAdmin              = $false
 }
 
-if (-not (Test-Path $script:LogRoot)) {
-    New-Item -ItemType Directory -Path $script:LogRoot -Force | Out-Null
-}
-if (-not (Test-Path $script:SnapshotRoot)) {
-    New-Item -ItemType Directory -Path $script:SnapshotRoot -Force | Out-Null
-}
-
 $script:RunStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$script:LogFile = Join-Path $script:LogRoot ('update-log-' + $script:RunStamp + '.txt')
+$script:LogFile = if ($AuditOnly) { '(disabled in AuditOnly mode)' } else { Join-Path $script:LogRoot ('update-log-' + $script:RunStamp + '.txt') }
 
-try {
-    Start-Transcript -Path $script:LogFile -Force | Out-Null
-} catch {}
+# AuditOnly is a true dry run: do not create directories, logs, snapshots, or
+# delete retained files. Read-only capability and system-state checks still run.
+if (-not $AuditOnly) {
+    if (-not (Test-Path $script:LogRoot)) {
+        New-Item -ItemType Directory -Path $script:LogRoot -Force | Out-Null
+    }
+    if (-not (Test-Path $script:SnapshotRoot)) {
+        New-Item -ItemType Directory -Path $script:SnapshotRoot -Force | Out-Null
+    }
+
+    try {
+        Start-Transcript -Path $script:LogFile -Force | Out-Null
+    } catch {}
+}
 
 function Find-CommandExecutable {
     param([string]$CommandName)
@@ -149,6 +170,105 @@ function Add-SectionResult {
     }
 }
 
+function ConvertTo-NativeArgument {
+    param([AllowEmptyString()][string]$Value)
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return ('"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"')
+}
+
+function Invoke-TimedExternalCommand {
+    param(
+        [Parameter(Mandatory=$true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSeconds = $CommandTimeoutSeconds
+    )
+
+    if ($script:CommandPaths.ContainsKey($FilePath)) {
+        $actualPath = $script:CommandPaths[$FilePath]
+    } else {
+        $resolved = Get-Command $FilePath -ErrorAction SilentlyContinue | Select-Object -First 1
+        $actualPath = if ($resolved -and $resolved.Source) { $resolved.Source } else { $FilePath }
+    }
+    $actualArgs = @($Arguments)
+    $extension = [IO.Path]::GetExtension($actualPath)
+
+    if ($extension -in @('.cmd','.bat')) {
+        $actualArgs = @('/d','/s','/c',(('"' + $actualPath + '" ') + (($Arguments | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' ')))
+        $actualPath = $env:ComSpec
+    } elseif ($extension -eq '.ps1') {
+        $actualArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$actualPath) + $Arguments
+        $actualPath = (Get-Command powershell.exe -ErrorAction Stop).Source
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $actualPath
+    $psi.Arguments = (($actualArgs | ForEach-Object { ConvertTo-NativeArgument ([string]$_) }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+
+    try {
+        if (-not $process.Start()) { throw "Could not start $FilePath" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch {}
+            $process.WaitForExit()
+            return [pscustomobject]@{ Success=$false; TimedOut=$true; ExitCode=$null; Output=''; Error="Timed out after $TimeoutSeconds seconds" }
+        }
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
+        return [pscustomobject]@{
+            Success = ($process.ExitCode -eq 0)
+            TimedOut = $false
+            ExitCode = $process.ExitCode
+            Output = $stdout.TrimEnd()
+            Error = $stderr.TrimEnd()
+        }
+    } catch {
+        return [pscustomobject]@{ Success=$false; TimedOut=$false; ExitCode=$null; Output=''; Error=$_.Exception.Message }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Invoke-CommandWithRetry {
+    param(
+        [Parameter(Mandatory=$true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int]$MaxAttempts = 1,
+        [int]$TimeoutSeconds = $CommandTimeoutSeconds
+    )
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $result = Invoke-TimedExternalCommand -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+        $result | Add-Member -NotePropertyName Attempts -NotePropertyValue $attempt -Force
+        if ($result.Success -or $attempt -eq $MaxAttempts) { return $result }
+        $delay = [math]::Min(30, [math]::Pow(2, $attempt - 1))
+        Write-Warn "Command failed; retrying in $delay second(s) ($attempt/$MaxAttempts): $FilePath"
+        Start-Sleep -Seconds $delay
+    }
+}
+
+function Invoke-WebRequestWithRetry {
+    param([Parameter(Mandatory=$true)][string]$Uri, [int]$TimeoutSec = 30)
+    if ($script:WebResponseCache.ContainsKey($Uri)) { return $script:WebResponseCache[$Uri] }
+    for ($attempt = 1; $attempt -le $NetworkRetryCount; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+            $script:WebResponseCache[$Uri] = $response
+            return $response
+        } catch {
+            if ($attempt -eq $NetworkRetryCount) { throw }
+            $delay = [math]::Min(30, [math]::Pow(2, $attempt - 1))
+            Write-Warn "Network request failed; retrying in $delay second(s): $Uri"
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
 function Test-IsAdmin {
     return ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
@@ -163,10 +283,11 @@ function Invoke-ExternalCommand {
     )
 
     try {
-        & $FilePath @Arguments
-        $exitCode = $LASTEXITCODE
+        $commandResult = Invoke-CommandWithRetry -FilePath $FilePath -Arguments $Arguments -MaxAttempts $NetworkRetryCount
+        if ($commandResult.Output) { Write-Host $commandResult.Output }
+        $exitCode = $commandResult.ExitCode
 
-        if ($AllowNonZero -or $exitCode -eq 0) {
+        if ($AllowNonZero -or $commandResult.Success) {
             if ($SuccessMessage) { Write-Ok $SuccessMessage }
             return [pscustomobject]@{
                 Success  = $true
@@ -174,7 +295,8 @@ function Invoke-ExternalCommand {
             }
         }
 
-        Write-Err ($FailurePrefix + ' (exit code ' + $exitCode + ')')
+        $failureDetail = if ($commandResult.TimedOut) { $commandResult.Error } elseif ($commandResult.Error) { $commandResult.Error } else { 'exit code ' + $exitCode }
+        Write-Err ($FailurePrefix + ' (' + $failureDetail + ')')
         return [pscustomobject]@{
             Success  = $false
             ExitCode = $exitCode
@@ -268,14 +390,52 @@ function Test-PendingReboot {
     }
 }
 
+function Get-SystemInventoryCached {
+    if ($script:InventoryCache) { return $script:InventoryCache }
+    Write-Host '  Building shared system inventory cache...' -ForegroundColor Gray
+    $script:InventoryCache = [pscustomobject]@{
+        ComputerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+        BIOS           = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
+        BaseBoard      = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
+        OperatingSystem= Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+        GPUs           = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
+        Disks          = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -ne 'USB' })
+    }
+    return $script:InventoryCache
+}
+
+function Select-UpdateCategories {
+    if (-not $InteractiveMenu -or -not [Environment]::UserInteractive) { return }
+    Write-BlankLine
+    Write-Host 'Update categories (comma-separated; press Enter for All):' -ForegroundColor Cyan
+    Write-Host '  1 Core   2 Packages   3 Tools   4 Windows   5 Snapshots   6 Hardware   A All' -ForegroundColor Gray
+    $answer = Read-Host 'Selection [A]'
+    if ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^(a|all)$') {
+        $script:SelectedCategories = @('All')
+        return
+    }
+    $map = @{ '1'='Core'; '2'='Packages'; '3'='Tools'; '4'='Windows'; '5'='Snapshots'; '6'='Hardware' }
+    $chosen = @()
+    foreach ($entry in ($answer -split ',')) {
+        $key = $entry.Trim()
+        if ($map.ContainsKey($key)) { $chosen += $map[$key] }
+        elseif ($key -in @('Core','Packages','Tools','Windows','Snapshots','Hardware')) { $chosen += $key }
+    }
+    if ($chosen.Count -eq 0) { $chosen = @('All') }
+    $script:SelectedCategories = @($chosen | Select-Object -Unique)
+}
+
 function Should-RunPhase {
     param([string]$Phase)
+
+    if ($Phase -eq 'Hardware' -and $SkipHardware) { return $false }
+    if ($script:SelectedCategories -notcontains 'All' -and $script:SelectedCategories -notcontains $Phase) { return $false }
 
     switch ($Mode) {
         'All'     { return $true }
         'Fast'    { return ($Phase -in @('Core','Packages','Tools','Snapshots')) }
         'Full'    { return ($Phase -in @('Core','Packages','Tools','Windows','Snapshots')) }
-        'Drivers' { return ($Phase -in @('Drivers','Snapshots','Core')) }
+        'Drivers' { return ($Phase -in @('Hardware','Windows','Snapshots','Core')) }
         default   { return $true }
     }
 }
@@ -335,8 +495,9 @@ function Initialize-Capabilities {
         }
     }
 
-    try {
-        Write-Host '  Cleaning up old logs and snapshots...' -ForegroundColor Gray
+    if (-not $AuditOnly) {
+        try {
+            Write-Host '  Cleaning up old logs and snapshots...' -ForegroundColor Gray
         Get-ChildItem -Path $script:LogRoot -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
             Remove-Item -Force -ErrorAction SilentlyContinue
@@ -345,9 +506,12 @@ function Initialize-Capabilities {
             Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
-        Write-Ok ('Old logs/snapshots older than ' + $LogRetentionDays + ' days cleaned up')
-    } catch {
-        Write-Warn ('Log/snapshot cleanup encountered an issue: ' + $_)
+            Write-Ok ('Old logs/snapshots older than ' + $LogRetentionDays + ' days cleaned up')
+        } catch {
+            Write-Warn ('Log/snapshot cleanup encountered an issue: ' + $_)
+        }
+    } else {
+        Write-Info 'AuditOnly enabled. Log/snapshot cleanup skipped.'
     }
 
     Write-Host '  Checking for pending reboot...' -ForegroundColor Gray
@@ -366,7 +530,8 @@ function Initialize-Capabilities {
     Write-Host ('  SkipWebLookup: ' + [string]$SkipWebLookup) -ForegroundColor Gray
     Write-BlankLine
 
-    Add-SectionResult -Name 'Preflight' -Status 'Success' -Details 'Capabilities mapped, retention applied, reboot state checked'
+    $preflightDetails = if ($AuditOnly) { 'Capabilities mapped, retention skipped, reboot state checked' } else { 'Capabilities mapped, retention applied, reboot state checked' }
+    Add-SectionResult -Name 'Preflight' -Status 'Success' -Details $preflightDetails
 }
 
 function Export-InventorySnapshots {
@@ -386,11 +551,12 @@ function Export-InventorySnapshots {
         try {
             Write-BlankLine
             Write-Host '  Collecting system inventory...' -ForegroundColor Gray
-            $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
-            $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
-            $baseBoard = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
-            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
-            $gpus = Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue
+            $sharedInventory = Get-SystemInventoryCached
+            $computerSystem = $sharedInventory.ComputerSystem
+            $bios = $sharedInventory.BIOS
+            $baseBoard = $sharedInventory.BaseBoard
+            $os = $sharedInventory.OperatingSystem
+            $gpus = $sharedInventory.GPUs
 
             $inventory = [pscustomobject]@{
                 Timestamp            = (Get-Date).ToString('s')
@@ -408,7 +574,7 @@ function Export-InventorySnapshots {
                 BIOSVersion          = $bios.SMBIOSBIOSVersion
                 BIOSReleaseDate      = $bios.ReleaseDate
                 GPUs                 = ($gpus | Select-Object -ExpandProperty Name) -join '; '
-                DiskDrives           = ((Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -ne 'USB' } | ForEach-Object { $_.Model + ' (' + $_.MediaType + ', ' + [math]::Round($_.Size/1GB) + ' GB, ' + $_.InterfaceType + ')' }) -join '; ')
+                DiskDrives           = (($sharedInventory.Disks | ForEach-Object { $_.Model + ' (' + $_.MediaType + ', ' + [math]::Round($_.Size/1GB) + ' GB, ' + $_.InterfaceType + ')' }) -join '; ')
                 WingetPresent        = $script:Capabilities['winget']
                 PythonPresent        = $script:Capabilities['python']
                 DotnetPresent        = $script:Capabilities['dotnet']
@@ -442,8 +608,8 @@ function Export-InventorySnapshots {
             try {
                 Write-Host '  Exporting winget package list...' -ForegroundColor Gray
                 $exportPath = Join-Path $script:SnapshotRoot ('winget-export-' + $script:RunStamp + '.json')
-                winget export -o $exportPath --accept-source-agreements | Out-Null
-                if ($LASTEXITCODE -eq 0 -and (Test-Path $exportPath)) {
+                $exportResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('export','-o',$exportPath,'--accept-source-agreements')
+                if ($exportResult.Success -and (Test-Path $exportPath)) {
                     Write-Ok ('winget export saved: ' + $exportPath)
                     $didWingetExport = $true
                 } else {
@@ -482,12 +648,20 @@ function Update-WingetPackages {
         $r1 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('source','update') -SuccessMessage 'winget sources updated' -FailurePrefix 'winget source update failed:'
         $actions.Add([pscustomobject]@{ Name='source update'; Success=$r1.Success; ExitCode=$r1.ExitCode }) | Out-Null
 
-        $r2 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','Microsoft.AppInstaller','--accept-source-agreements','--accept-package-agreements') -SuccessMessage 'winget/App Installer update attempted' -FailurePrefix 'winget self-update failed:' -AllowNonZero
-        $actions.Add([pscustomobject]@{ Name='App Installer upgrade'; Success=$r2.Success; ExitCode=$r2.ExitCode }) | Out-Null
+        # "No available upgrade" is a normal WinGet result, not a transient
+        # network failure, so do not retry the App Installer self-check.
+        $r2 = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','Microsoft.AppInstaller','--accept-source-agreements','--accept-package-agreements')
+        $appInstallerCurrent = ($r2.Output + $r2.Error) -match 'No available upgrade|No newer package versions'
+        $appInstallerSuccess = ($r2.Success -or $appInstallerCurrent)
+        if ($appInstallerCurrent) { Write-Ok 'WinGet/App Installer is already current' }
+        elseif ($r2.Success) { Write-Ok 'WinGet/App Installer updated' }
+        else { Write-Warn ('WinGet/App Installer check returned exit ' + $r2.ExitCode) }
+        $actions.Add([pscustomobject]@{ Name='App Installer check'; Success=$appInstallerSuccess; Deferred=$false; ExitCode=$r2.ExitCode }) | Out-Null
 
         Write-Host '  Checking for available package upgrades...' -ForegroundColor Gray
-        $upgradeList = & winget list --upgrade-available --accept-source-agreements 2>$null
-        if ($LASTEXITCODE -eq 0 -and $upgradeList) {
+        $upgradeResult = Invoke-CommandWithRetry -FilePath 'winget' -Arguments @('list','--upgrade-available','--accept-source-agreements') -MaxAttempts $NetworkRetryCount
+        $upgradeList = $upgradeResult.Output -split "`r?`n"
+        if ($upgradeResult.Success -and $upgradeList) {
             $packageLines = @($upgradeList | Select-Object -Skip 2 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
             # Filter out summary lines that don't look like package entries
             $packageLines = @($packageLines | Where-Object { $_ -notmatch '^\d+\s+upgrades? available' })
@@ -497,17 +671,36 @@ function Update-WingetPackages {
                 foreach ($line in $packageLines) {
                     Write-Host "    - $line" -ForegroundColor Gray
                 }
-                Write-Host '  Upgrading packages...' -ForegroundColor Cyan
-                Write-Host '  This may take several minutes...' -ForegroundColor Gray
+                Write-Host '  Upgrading packages individually so one installer cannot block the rest...' -ForegroundColor Cyan
+
+                foreach ($line in $packageLines) {
+                    # Parse from the stable right-hand columns. WinGet may leave
+                    # only one space before the ID when the display name is long.
+                    $match = [regex]::Match($line, '^(.+?)\s+(\S+\.\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$')
+                    if (-not $match.Success) {
+                        Write-Warn ("Could not parse WinGet package row; skipped: $line")
+                        continue
+                    }
+                    $packageName = $match.Groups[1].Value.Trim()
+                    $packageId = $match.Groups[2].Value.Trim()
+
+                    if ($packageId -eq 'Microsoft.VisualStudioCode' -and (Get-Process -Name 'Code' -ErrorAction SilentlyContinue)) {
+                        Write-Warn 'Visual Studio Code is running; its update is deferred until Code is closed.'
+                        $actions.Add([pscustomobject]@{ Name=$packageName; Success=$true; Deferred=$true; ExitCode=$null }) | Out-Null
+                        continue
+                    }
+
+                    Write-Host ("  Updating $packageName ($packageId)...") -ForegroundColor Gray
+                    $packageResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','--id',$packageId,'--exact','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent')
+                    if ($packageResult.Output) { Write-Host $packageResult.Output }
+                    if ($packageResult.Success) { Write-Ok "$packageName updated" }
+                    else { Write-Err ("$packageName update failed (exit $($packageResult.ExitCode))") }
+                    $actions.Add([pscustomobject]@{ Name=$packageName; Success=$packageResult.Success; Deferred=$false; ExitCode=$packageResult.ExitCode }) | Out-Null
+                }
             } else {
                 Write-Host '  No packages available for upgrade' -ForegroundColor Green
             }
         }
-
-        Write-BlankLine
-
-        $r3 = Invoke-ExternalCommand -FilePath 'winget' -Arguments @('upgrade','--all','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent') -SuccessMessage 'winget package updates completed' -FailurePrefix 'winget package update failed:'
-        $actions.Add([pscustomobject]@{ Name='upgrade all'; Success=$r3.Success; ExitCode=$r3.ExitCode }) | Out-Null
     }
 
     if (-not $commandPresent) {
@@ -518,9 +711,12 @@ function Update-WingetPackages {
     $total = $actions.Count
     $successes = @($actions | Where-Object { $_.Success }).Count
     $failures = $total - $successes
+    $deferred = @($actions | Where-Object { $_.Deferred }).Count
 
     if ($total -eq 0) {
         Add-SectionResult -Name 'WinGet Packages' -Status 'Failed' -Details 'winget present, but no actions were tracked'
+    } elseif ($failures -eq 0 -and $deferred -gt 0) {
+        Add-SectionResult -Name 'WinGet Packages' -Status 'ExpectedLimit' -Details ($deferred.ToString() + ' package(s) deferred because the application is running; all other actions succeeded')
     } elseif ($failures -eq 0) {
         Add-SectionResult -Name 'WinGet Packages' -Status 'Success' -Details ($successes.ToString() + '/' + $total + ' actions succeeded')
     } elseif ($successes -gt 0) {
@@ -555,12 +751,12 @@ function Update-PythonPackages {
 
         try {
             Write-Host '  Upgrading pip...' -ForegroundColor Gray
-            $pipOutput = & python -m pip install --upgrade pip 2>&1
-            if (($pipOutput | Out-String) -match 'Retrying \(Retry') {
+            $pipCommand = Invoke-CommandWithRetry -FilePath 'python' -Arguments @('-m','pip','install','--upgrade','pip') -MaxAttempts $NetworkRetryCount
+            if ($pipCommand.Attempts -gt 1) {
                 $result.HadRetries = $true
             }
-            $pipExit = $LASTEXITCODE
-            if ($pipExit -eq 0) {
+            $pipExit = $pipCommand.ExitCode
+            if ($pipCommand.Success) {
                 Write-Ok 'pip updated'
                 $result.PipUpdated = $true
             } else {
@@ -575,8 +771,9 @@ function Update-PythonPackages {
         try {
             Write-BlankLine
             Write-Host '  Checking for outdated Python packages...' -ForegroundColor Gray
-            $json = & python -m pip list --outdated --format=json 2>$null
-            if ($LASTEXITCODE -eq 0) {
+            $pipListCommand = Invoke-CommandWithRetry -FilePath 'python' -Arguments @('-m','pip','list','--outdated','--format=json') -MaxAttempts $NetworkRetryCount
+            $json = $pipListCommand.Output
+            if ($pipListCommand.Success) {
                 $result.CheckSucceeded = $true
 
                 $text = ($json | Out-String).Trim()
@@ -607,15 +804,15 @@ function Update-PythonPackages {
                     } else {
                         Write-Host ("  Updating $($toUpdate.Count) packages in batch...") -ForegroundColor Gray
                         # Update all packages in a single pip call for better performance
-                        & python -m pip install --upgrade $toUpdate
-                        if ($LASTEXITCODE -eq 0) {
+                        $batchResult = Invoke-CommandWithRetry -FilePath 'python' -Arguments (@('-m','pip','install','--upgrade') + $toUpdate) -MaxAttempts $NetworkRetryCount
+                        if ($batchResult.Success) {
                             $result.UpdatedPackages = $toUpdate.Count
                             Write-Ok ("Python packages updated: $($toUpdate.Count)")
                         } else {
                             Write-Err "Batch Python package update failed. Attempting individual updates..."
                             foreach ($pkgName in $toUpdate) {
-                                & python -m pip install --upgrade $pkgName
-                                if ($LASTEXITCODE -eq 0) { $result.UpdatedPackages++ }
+                                $packageResult = Invoke-CommandWithRetry -FilePath 'python' -Arguments @('-m','pip','install','--upgrade',$pkgName) -MaxAttempts $NetworkRetryCount
+                                if ($packageResult.Success) { $result.UpdatedPackages++ }
                                 else { $result.Errors.Add("Failed: $pkgName") }
                             }
                         }
@@ -747,37 +944,32 @@ function Update-CommonPackageManagers {
 
     $null = Invoke-IfCommandExists -CommandName 'choco' -MissingMessage 'Chocolatey not found (skipped)' -Action {
         Write-Host '  Chocolatey found. Updating packages...' -ForegroundColor Gray
-        & choco upgrade all -y
-        $actions.Add([pscustomobject]@{ Name='Chocolatey'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'Chocolatey packages updated' } else { Write-Err ('Chocolatey update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-ExternalCommand -FilePath 'choco' -Arguments @('upgrade','all','-y') -SuccessMessage 'Chocolatey packages updated' -FailurePrefix 'Chocolatey update failed:'
+        $actions.Add([pscustomobject]@{ Name='Chocolatey'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 
     $null = Invoke-IfCommandExists -CommandName 'scoop' -MissingMessage 'Scoop not found (skipped)' -Action {
         Write-Host '  Scoop found. Updating packages...' -ForegroundColor Gray
-        & scoop update '*'
-        $actions.Add([pscustomobject]@{ Name='Scoop'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'Scoop packages updated' } else { Write-Err ('Scoop update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-ExternalCommand -FilePath 'scoop' -Arguments @('update','*') -SuccessMessage 'Scoop packages updated' -FailurePrefix 'Scoop update failed:'
+        $actions.Add([pscustomobject]@{ Name='Scoop'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 
     $null = Invoke-IfCommandExists -CommandName 'npm' -MissingMessage 'npm not found (skipped)' -Action {
         Write-Host '  npm found. Updating global packages...' -ForegroundColor Gray
-        & npm update -g
-        $actions.Add([pscustomobject]@{ Name='npm'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'npm global packages updated' } else { Write-Err ('npm update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-ExternalCommand -FilePath 'npm' -Arguments @('update','-g') -SuccessMessage 'npm global packages updated' -FailurePrefix 'npm update failed:'
+        $actions.Add([pscustomobject]@{ Name='npm'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 
     $null = Invoke-IfCommandExists -CommandName 'pnpm' -MissingMessage 'pnpm not found (skipped)' -Action {
         Write-Host '  pnpm found. Updating global packages...' -ForegroundColor Gray
-        & pnpm update -g
-        $actions.Add([pscustomobject]@{ Name='pnpm'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'pnpm global packages updated' } else { Write-Err ('pnpm update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-ExternalCommand -FilePath 'pnpm' -Arguments @('update','-g') -SuccessMessage 'pnpm global packages updated' -FailurePrefix 'pnpm update failed:'
+        $actions.Add([pscustomobject]@{ Name='pnpm'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 
     $null = Invoke-IfCommandExists -CommandName 'yarn' -MissingMessage 'Yarn not found (skipped)' -Action {
         Write-Host '  Yarn found. Updating global packages...' -ForegroundColor Gray
-        & yarn global upgrade
-        $actions.Add([pscustomobject]@{ Name='Yarn'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'Yarn global packages updated' } else { Write-Err ('Yarn update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-ExternalCommand -FilePath 'yarn' -Arguments @('global','upgrade') -SuccessMessage 'Yarn global packages updated' -FailurePrefix 'Yarn update failed:'
+        $actions.Add([pscustomobject]@{ Name='Yarn'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 
     $total = $actions.Count
@@ -812,21 +1004,21 @@ function Update-DotNetAndRust {
         Write-Host '  Checking for .NET SDK...' -ForegroundColor Gray
         if (Test-DotNetSdkInstalled) {
             Write-Host '  dotnet found and .NET SDK detected. Updating global tools...' -ForegroundColor Gray
-            & dotnet tool update --all --global
-            if ($LASTEXITCODE -eq 0) {
+            $dotnetResult = Invoke-CommandWithRetry -FilePath 'dotnet' -Arguments @('tool','update','--all','--global') -MaxAttempts $NetworkRetryCount
+            if ($dotnetResult.Success) {
                 Write-Ok '.NET global tools updated'
                 $dotnetStatus = 'Success'
                 $dotnetDetails = '.NET SDK detected; global tools updated'
             } else {
                 Write-Warn '.NET built-in global tool update failed, trying dotnet-update-all-tools if available'
                 if (Get-Command 'dotnet-update-all-tools' -ErrorAction SilentlyContinue) {
-                    & dotnet-update-all-tools
-                    if ($LASTEXITCODE -eq 0) {
+                    $fallbackResult = Invoke-CommandWithRetry -FilePath 'dotnet-update-all-tools' -MaxAttempts $NetworkRetryCount
+                    if ($fallbackResult.Success) {
                         Write-Ok 'dotnet-update-all-tools completed'
                         $dotnetStatus = 'Success'
                         $dotnetDetails = '.NET SDK detected; fallback helper completed'
                     } else {
-                        Write-Err ('dotnet-update-all-tools failed (exit code ' + $LASTEXITCODE + ')')
+                        Write-Err ('dotnet-update-all-tools failed (exit code ' + $fallbackResult.ExitCode + ')')
                         $dotnetStatus = 'Partial'
                         $dotnetDetails = 'SDK detected; built-in and fallback helper failed'
                     }
@@ -852,27 +1044,27 @@ function Update-DotNetAndRust {
         Write-Host '  cargo found. Checking for cargo-install-update...' -ForegroundColor Gray
         Write-Host '  Checking Rust tooling...' -ForegroundColor Gray
         if (Get-Command 'cargo-install-update' -ErrorAction SilentlyContinue) {
-            & cargo-install-update -a
-            if ($LASTEXITCODE -eq 0) {
+            $cargoUpdateResult = Invoke-CommandWithRetry -FilePath 'cargo-install-update' -Arguments @('-a') -MaxAttempts $NetworkRetryCount
+            if ($cargoUpdateResult.Success) {
                 Write-Ok 'Rust cargo-installed binaries updated'
                 $cargoStatus = 'Success'
                 $cargoDetails = 'cargo-install-update completed'
             } else {
-                Write-Err ('cargo-install-update failed (exit code ' + $LASTEXITCODE + ')')
+                Write-Err ('cargo-install-update failed (exit code ' + $cargoUpdateResult.ExitCode + ')')
                 $cargoStatus = 'Failed'
                 $cargoDetails = 'cargo-install-update failed'
             }
         } else {
             Write-Host '  cargo-install-update not found. Installing helper...' -ForegroundColor Gray
-            & cargo install cargo-update
-            if ($LASTEXITCODE -eq 0 -and (Get-Command 'cargo-install-update' -ErrorAction SilentlyContinue)) {
-                & cargo-install-update -a
-                if ($LASTEXITCODE -eq 0) {
+            $installHelperResult = Invoke-CommandWithRetry -FilePath 'cargo' -Arguments @('install','cargo-update') -MaxAttempts $NetworkRetryCount
+            if ($installHelperResult.Success -and (Get-Command 'cargo-install-update' -ErrorAction SilentlyContinue)) {
+                $cargoUpdateResult = Invoke-CommandWithRetry -FilePath 'cargo-install-update' -Arguments @('-a') -MaxAttempts $NetworkRetryCount
+                if ($cargoUpdateResult.Success) {
                     Write-Ok 'Rust cargo-installed binaries updated'
                     $cargoStatus = 'Success'
                     $cargoDetails = 'cargo-update helper installed and updates applied'
                 } else {
-                    Write-Err ('cargo-install-update failed (exit code ' + $LASTEXITCODE + ')')
+                    Write-Err ('cargo-install-update failed (exit code ' + $cargoUpdateResult.ExitCode + ')')
                     $cargoStatus = 'Partial'
                     $cargoDetails = 'helper installed, update pass failed'
                 }
@@ -913,16 +1105,16 @@ function Update-AdditionalPythonTools {
 
     $null = Invoke-IfCommandExists -CommandName 'poetry' -MissingMessage 'Poetry not found (skipped)' -Action {
         Write-Host '  Poetry found. Self-updating...' -ForegroundColor Gray
-        & poetry self update
-        $actions.Add([pscustomobject]@{ Name='Poetry'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'Poetry updated' } else { Write-Err ('Poetry update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-CommandWithRetry -FilePath 'poetry' -Arguments @('self','update') -MaxAttempts $NetworkRetryCount
+        $actions.Add([pscustomobject]@{ Name='Poetry'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
+        if ($r.Success) { Write-Ok 'Poetry updated' } else { Write-Err ('Poetry update failed (exit code ' + $r.ExitCode + ')') }
     }
 
     $null = Invoke-IfCommandExists -CommandName 'uv' -MissingMessage 'uv not found (skipped)' -Action {
         Write-Host '  uv found. Self-updating...' -ForegroundColor Gray
-        & uv self update
-        $actions.Add([pscustomobject]@{ Name='uv'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'uv updated' } else { Write-Err ('uv update failed (exit code ' + $LASTEXITCODE + ')') }
+        $r = Invoke-CommandWithRetry -FilePath 'uv' -Arguments @('self','update') -MaxAttempts $NetworkRetryCount
+        $actions.Add([pscustomobject]@{ Name='uv'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
+        if ($r.Success) { Write-Ok 'uv updated' } else { Write-Err ('uv update failed (exit code ' + $r.ExitCode + ')') }
     }
 
     $total = $actions.Count
@@ -940,7 +1132,7 @@ function Update-AdditionalPythonTools {
 }
 
 function Update-Steam {
-    if (-not (Should-RunPhase 'Drivers') -or $SkipSteam) { return }
+    if (-not (Should-RunPhase 'Hardware') -or $SkipSteam) { return }
 
     Write-Section '[8/20] Checking Steam...'
 
@@ -977,7 +1169,7 @@ function Update-Steam {
 }
 
 function Update-VendorUtilities {
-    if (-not (Should-RunPhase 'Drivers') -or $SkipVendorUtilities) { return }
+    if (-not (Should-RunPhase 'Hardware') -or $SkipVendorUtilities) { return }
 
     Write-Section '[9/20] Launching vendor update utilities if installed...'
 
@@ -997,7 +1189,10 @@ function Update-VendorUtilities {
     Write-BlankLine
     $candidates = @(
         @{ Name='Dell Command Update'; Paths=@('C:\Program Files\Dell\CommandUpdate\dcu-cli.exe'); Args=@('/applyUpdates','-silent'); Match=$null },
+        @{ Name='HP Image Assistant'; Paths=@('C:\SWSetup\HPIA\HPImageAssistant.exe','C:\Program Files\HP\HPIA\HPImageAssistant.exe'); Args=@('/Operation:Analyze','/Action:Install','/Silent'); Match=$null },
+        @{ Name='HP Support Assistant'; Paths=@('C:\Program Files (x86)\HP\HP Support Framework\HPSF.exe'); Args=@(); Match=$null },
         @{ Name='Lenovo System Update'; Paths=@('C:\Program Files (x86)\Lenovo\System Update\tvsu.exe'); Args=@('/CM','-search','A','-action','INSTALL','-includerebootpackages','1'); Match=$null },
+        @{ Name='Framework Driver Bundle'; Paths=@('C:\Program Files\Framework\Framework Laptop Driver Bundle\FrameworkDriverBundle.exe'); Args=@(); Match=$null },
         @{ Name='MyASUS'; Paths=@('C:\Program Files (x86)\ASUS\MyASUS\MyASUS.exe'); Args=@(); Match=$null },
         @{ Name='MSI Center'; Paths=@('C:\Program Files (x86)\MSI\One Dragon Center\OneDragonCenter.exe','C:\Program Files\MSI\MSI Center\MSI.CentralServer.exe'); Args=@(); Match=$null },
         @{ Name='Gigabyte Control Center'; Paths=@('C:\Program Files\GIGABYTE\Control Center\GCC.exe'); Args=@(); Match=$null },
@@ -1005,6 +1200,8 @@ function Update-VendorUtilities {
         @{ Name='Samsung Magician'; Paths=@('C:\Program Files\Samsung\Samsung Magician\SamsungMagician.exe','C:\Program Files (x86)\Samsung\Samsung Magician\SamsungMagician.exe'); Args=@(); Match=$null },
         @{ Name='Western Digital Dashboard'; Paths=@('C:\Program Files\Western Digital\SSD Dashboard\WD SSD Dashboard.exe'); Args=@(); Match=$null },
         @{ Name='Crucial Storage Executive'; Paths=@('C:\Program Files\Crucial\Crucial Storage Executive\StorageExecutive.exe'); Args=@(); Match=$null },
+        @{ Name='Kingston SSD Manager'; Paths=@('C:\Program Files\Kingston\SSD Manager\SSDManager.exe','C:\Program Files (x86)\Kingston\SSD Manager\SSDManager.exe'); Args=@(); Match=$null },
+        @{ Name='Solidigm Storage Tool'; Paths=@('C:\Program Files\Solidigm\Solidigm Storage Tool\Solidigm.UI.exe'); Args=@(); Match=$null },
         @{ Name='Intel Driver and Support Assistant'; Paths=@('C:\Program Files (x86)\Intel\Driver and Support Assistant\DSATray.exe'); Args=@(); Match='Intel|Arc' },
         @{ Name='AMD Software'; Paths=@('C:\Program Files\AMD\CNext\CNext\RadeonSoftware.exe'); Args=@(); Match='AMD|Radeon|RX' },
         @{ Name='NVIDIA App'; Paths=@('C:\Program Files\NVIDIA Corporation\NVIDIA app\CEF\NVIDIA App.exe'); Args=@(); Match='NVIDIA|GeForce|Quadro|RTX|GTX' },
@@ -1017,7 +1214,7 @@ function Update-VendorUtilities {
     $gpuNames = @()
     try {
         Write-Host '  Detecting GPU hardware...' -ForegroundColor Gray
-        $gpuNames = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue |
+        $gpuNames = @((Get-SystemInventoryCached).GPUs |
             Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic Display|Microsoft Hyper-V|Miracast|Indirect' } |
             Select-Object -ExpandProperty Name)
     } catch {}
@@ -1139,27 +1336,28 @@ function Get-LatestASRockBiosInfo {
     if ($BoardManufacturer -notmatch 'ASRock') { return $null }
     if ($SkipWebLookup) { return $null }
 
-    # Quick connectivity check
-    if (-not (Test-Connection -ComputerName www.asrock.com -Count 1 -Quiet)) {
-        return $null
-    }
-
     try {
-        $url = 'https://www.asrock.com/support/index.asp?cat=BIOS'
-        $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20
-        $content = $response.Content
-        if (-not $content) { return $null }
-
-        $escapedBoard = [regex]::Escape($BoardProduct)
-        $pattern = $escapedBoard + '\s*</td>\s*<td[^>]*>\s*([^<]+?)\s*</td>\s*<td[^>]*>\s*([^<]+?)\s*</td>'
-        $match = [regex]::Match($content, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-
-        if ($match.Success) {
-            return [pscustomobject]@{
-                SourceUrl     = $url
-                Board         = $BoardProduct
-                LatestVersion = $match.Groups[1].Value.Trim()
-                LatestDate    = $match.Groups[2].Value.Trim()
+        $officialUrl = 'https://pg.asrock.com/support/index.asp?cat=BIOS'
+        $lookupUrls = @(
+            $officialUrl,
+            'https://pg-asrock-com.translate.goog/support/index.asp?cat=BIOS&_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en'
+        )
+        foreach ($lookupUrl in $lookupUrls) {
+            try { $content = (Invoke-WebRequestWithRetry -Uri $lookupUrl -TimeoutSec 30).Content } catch { continue }
+            if (-not $content) { continue }
+            foreach ($row in [regex]::Matches($content, '<tr[\s\S]*?</tr>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                if ($row.Value -notmatch [regex]::Escape($BoardProduct)) { continue }
+                $plainText = [System.Net.WebUtility]::HtmlDecode(($row.Value -replace '<[^>]+>', ' ')) -replace '\s+', ' '
+                $match = [regex]::Match($plainText, [regex]::Escape($BoardProduct) + '\s+([0-9]+\.[0-9A-Za-z\.]+)\s+([0-9]{1,4}[/-][0-9]{1,2}[/-][0-9]{1,4})', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                if ($match.Success) {
+                    return [pscustomobject]@{
+                        SourceUrl     = $officialUrl
+                        RetrievedVia  = $(if ($lookupUrl -eq $officialUrl) { 'Direct' } else { 'Google Translate proxy' })
+                        Board         = $BoardProduct
+                        LatestVersion = $match.Groups[1].Value.Trim()
+                        LatestDate    = $match.Groups[2].Value.Trim()
+                    }
+                }
             }
         }
 
@@ -1178,7 +1376,7 @@ function Get-NvidiaLatestDriverVersion {
     }
 
     try {
-        $driversPage = Invoke-WebRequest -Uri 'https://www.nvidia.com/en-us/drivers/' -UseBasicParsing -TimeoutSec 20
+        $driversPage = Invoke-WebRequestWithRetry -Uri 'https://www.nvidia.com/en-us/drivers/' -TimeoutSec 20
         $content = $driversPage.Content
         if (-not $content) { return $null }
 
@@ -1216,21 +1414,22 @@ function Get-IntelDriverInfo {
 }
 
 function Check-BIOS {
-    if (-not (Should-RunPhase 'Drivers')) { return }
+    if (-not (Should-RunPhase 'Hardware')) { return }
 
-    Write-Section '[10/20] Checking motherboard firmware online...'
+    Write-Section '[10/20] Checking motherboard BIOS version (read-only)...'
 
     if ($AuditOnly) {
-        Write-Info 'AuditOnly enabled. Would read motherboard/BIOS info and perform web lookup if enabled.'
-        Add-SectionResult -Name 'BIOS Check' -Status 'Audit' -Details 'Would compare installed BIOS against parsed vendor data'
+        Write-Info 'AuditOnly enabled. Would compare the installed BIOS with official vendor information; no firmware action is ever taken.'
+        Add-SectionResult -Name 'BIOS Check' -Status 'Audit' -Details 'Would perform a read-only BIOS version comparison'
         return
     }
 
     try {
         Write-Host '  Reading motherboard information...' -ForegroundColor Gray
-        $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
-        $bios = Get-CimInstance -ClassName Win32_BIOS
-        $baseBoard = Get-CimInstance -ClassName Win32_BaseBoard
+        $sharedInventory = Get-SystemInventoryCached
+        $computerSystem = $sharedInventory.ComputerSystem
+        $bios = $sharedInventory.BIOS
+        $baseBoard = $sharedInventory.BaseBoard
 
         Write-Host ('  Manufacturer: ' + $computerSystem.Manufacturer) -ForegroundColor Gray
         Write-Host ('  Model: ' + $computerSystem.Model) -ForegroundColor Gray
@@ -1244,66 +1443,52 @@ function Check-BIOS {
             return
         }
 
-        # Construct flashmyboard.com URL
         $manufacturer = if ($baseBoard.Manufacturer -match 'ASUSTeK|ASUS') { 'ASUS' }
                        elseif ($baseBoard.Manufacturer -match 'Micro-Star|MSI') { 'MSI' }
                        elseif ($baseBoard.Manufacturer -match 'ASRock') { 'ASRock' }
                        elseif ($baseBoard.Manufacturer -match 'Gigabyte|GIGABYTE') { 'Gigabyte' }
                        else { $baseBoard.Manufacturer }
+        $supportSlug = $baseBoard.Product -replace '\s+', '-'
+        $vendorSupportUrl = switch -Regex ($manufacturer) {
+            'ASUS'     { "https://www.asus.com/supportonly/$supportSlug/helpdesk_bios/"; break }
+            'MSI'      { "https://www.msi.com/Motherboard/$supportSlug/support#bios"; break }
+            'ASRock'   { 'https://pg.asrock.com/support/index.asp?cat=BIOS'; break }
+            'Gigabyte' { "https://www.gigabyte.com/Search?kw=$([uri]::EscapeDataString($baseBoard.Product))"; break }
+            'Dell'     { 'https://www.dell.com/support/home/drivers'; break }
+            'HP'       { 'https://support.hp.com/drivers'; break }
+            'Lenovo'   { 'https://pcsupport.lenovo.com/products'; break }
+            default    { $null }
+        }
 
-        $model = $baseBoard.Product -replace '[\s/]', '_'
-        $flashMyBoardUrl = "https://flashmyboard.com/mb/${manufacturer}_${model}"
+        Write-Host '  Read-only check: this script will never download, launch, or install BIOS firmware.' -ForegroundColor Cyan
+        $latestInfo = $null
+        if ($manufacturer -eq 'ASRock') {
+            Write-Host '  Checking the official ASRock BIOS listing...' -ForegroundColor Gray
+            $latestInfo = Get-LatestASRockBiosInfo -BoardProduct $baseBoard.Product -BoardManufacturer $baseBoard.Manufacturer
+        }
 
-        Write-Host '  Checking flashmyboard.com for latest BIOS version...' -ForegroundColor Gray
-        try {
-            $response = Invoke-WebRequest -Uri $flashMyBoardUrl -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
-            $content = $response.Content
-
-            # Try to extract BIOS version from the page - look for common patterns
-            $latestVersion = $null
-            $versionPatterns = @(
-                'Version\s*[:\s]*([0-9]+\.[0-9]+(?:\.[0-9]+)?)',
-                'BIOS\s*Version\s*[:\s]*([0-9]+\.[0-9]+(?:\.[0-9]+)?)',
-                'v([0-9]+\.[0-9]+(?:\.[0-9]+)?)',
-                '([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*BIOS'
-            )
-            
-            foreach ($pattern in $versionPatterns) {
-                $match = [regex]::Match($content, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-                if ($match.Success) {
-                    $latestVersion = $match.Groups[1].Value
-                    break
-                }
-            }
-
-            if ($latestVersion) {
-                Write-Host "  Latest BIOS version found: $latestVersion" -ForegroundColor Cyan
-                $cmp = Compare-VersionStrings -A $bios.SMBIOSBIOSVersion -B $latestVersion
-                if ($cmp -lt 0) {
-                    Write-Warn "BIOS update available: installed $($bios.SMBIOSBIOSVersion), latest $latestVersion"
-                    Write-Host '  Check for BIOS updates at:' -ForegroundColor Cyan
-                    Write-Host "  $flashMyBoardUrl" -ForegroundColor Yellow
-                    Add-SectionResult -Name 'BIOS Check' -Status 'Partial' -Details "BIOS update available: installed $($bios.SMBIOSBIOSVersion), latest $latestVersion"
-                } elseif ($cmp -eq 0) {
-                    Write-Ok "BIOS is up to date (version $latestVersion)"
-                    Add-SectionResult -Name 'BIOS Check' -Status 'Success' -Details "BIOS is up to date (version $latestVersion)"
-                } else {
-                    Write-Ok "Installed BIOS ($($bios.SMBIOSBIOSVersion)) appears newer than latest found ($latestVersion)"
-                    Add-SectionResult -Name 'BIOS Check' -Status 'Success' -Details "Installed BIOS appears newer than latest found"
-                }
+        if ($latestInfo -and $latestInfo.LatestVersion) {
+            $installedVersion = [string]$bios.SMBIOSBIOSVersion
+            $latestVersion = [string]$latestInfo.LatestVersion
+            Write-Host "  Installed BIOS: $installedVersion" -ForegroundColor Gray
+            Write-Host "  Latest official BIOS: $latestVersion ($($latestInfo.LatestDate))" -ForegroundColor Gray
+            Write-Host "  Retrieved via: $($latestInfo.RetrievedVia); authority: ASRock" -ForegroundColor Gray
+            $cmp = Compare-VersionStrings -A $installedVersion -B $latestVersion
+            if ($cmp -lt 0) {
+                Write-Warn "BIOS update available: installed $installedVersion, latest $latestVersion"
+                Write-Host "  Official information: $($latestInfo.SourceUrl)" -ForegroundColor Yellow
+                Add-SectionResult -Name 'BIOS Check' -Status 'Partial' -Details "Update available (informational only): installed $installedVersion, latest $latestVersion"
+            } elseif ($cmp -eq 0) {
+                Write-Ok "BIOS is current (version $installedVersion)"
+                Add-SectionResult -Name 'BIOS Check' -Status 'Success' -Details "BIOS is current (version $installedVersion)"
             } else {
-                Write-Host '  Could not determine latest BIOS version from website' -ForegroundColor Gray
-                Write-Host '  Check for BIOS updates at:' -ForegroundColor Cyan
-                Write-Host "  $flashMyBoardUrl" -ForegroundColor Yellow
-                Write-Host '  Please visit this link to download and install the latest firmware.' -ForegroundColor Gray
-                Add-SectionResult -Name 'BIOS Check' -Status 'Partial' -Details "Could not parse latest version; manual check required: $flashMyBoardUrl"
+                Write-Ok "Installed BIOS $installedVersion is newer than the latest official listing found ($latestVersion)"
+                Add-SectionResult -Name 'BIOS Check' -Status 'Success' -Details 'Installed BIOS is newer than official listing'
             }
-        } catch {
-            Write-Host '  Could not fetch BIOS information from website' -ForegroundColor Gray
-            Write-Host '  Check for BIOS updates at:' -ForegroundColor Cyan
-            Write-Host "  $flashMyBoardUrl" -ForegroundColor Yellow
-            Write-Host '  Please visit this link to download and install the latest firmware.' -ForegroundColor Gray
-            Add-SectionResult -Name 'BIOS Check' -Status 'Partial' -Details "Website fetch failed; manual check required: $flashMyBoardUrl"
+        } else {
+            Write-Warn 'Could not reliably determine the latest BIOS version automatically.'
+            if ($vendorSupportUrl) { Write-Host "  Official vendor information: $vendorSupportUrl" -ForegroundColor Yellow }
+            Add-SectionResult -Name 'BIOS Check' -Status 'ExpectedLimit' -Details 'Latest official BIOS version could not be determined; no action taken'
         }
     } catch {
         Write-Err ('Failed to get motherboard information: ' + $_)
@@ -1312,7 +1497,7 @@ function Check-BIOS {
 }
 
 function Check-SSDFirmware {
-    if (-not (Should-RunPhase 'Drivers')) { return }
+    if (-not (Should-RunPhase 'Hardware')) { return }
 
     Write-Section '[10a/20] Checking SSD firmware...'
 
@@ -1323,7 +1508,7 @@ function Check-SSDFirmware {
     }
 
     try {
-        $disks = Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -ne 'USB' -and $_.MediaType -match 'SSD|Fixed' }
+        $disks = (Get-SystemInventoryCached).Disks | Where-Object { $_.MediaType -match 'SSD|Fixed' }
         if (-not $disks) {
             Write-Warn 'No internal SSDs detected'
             Add-SectionResult -Name 'SSD Firmware' -Status 'Skipped' -Details 'No internal SSDs detected'
@@ -1345,6 +1530,10 @@ function Check-SSDFirmware {
             'Kingston' = @{ Name='Kingston SSD Manager'; Paths=@('C:\Program Files\Kingston\SSD Manager\SSDManager.exe','C:\Program Files (x86)\Kingston\SSD Manager\SSDManager.exe'); Url='https://www.kingston.com/en/support/technical/ssd-manager' }
             'SK Hynix' = @{ Name='SK Hynix SSD ToolBox'; Paths=@('C:\Program Files\SK Hynix\SSD ToolBox\SSDToolBox.exe','C:\Program Files (x86)\SK Hynix\SSD ToolBox\SSDToolBox.exe'); Url='https://hynix.com/support/download' }
             'Intel' = @{ Name='Intel SSD Toolbox'; Paths=@('C:\Program Files\Intel\Intel(R) SSD Toolbox\IntelSSDToolbox.exe','C:\Program Files (x86)\Intel\Intel(R) SSD Toolbox\IntelSSDToolbox.exe'); Url='https://www.intel.com/content/www/us/en/support/detect.html' }
+            'Solidigm' = @{ Name='Solidigm Storage Tool'; Paths=@('C:\Program Files\Solidigm\Solidigm Storage Tool\Solidigm.UI.exe'); Url='https://www.solidigm.com/support-page/drivers-downloads/ka-00085.html' }
+            'SanDisk' = @{ Name='SanDisk Dashboard'; Paths=@('C:\Program Files\SanDisk\SSD Dashboard\SanDisk SSD Dashboard.exe'); Url='https://support-en.sandisk.com/app/products/downloads/softwaredownloads' }
+            'Seagate' = @{ Name='SeaTools'; Paths=@('C:\Program Files\Seagate\SeaTools5\SeaTools.exe'); Url='https://www.seagate.com/support/downloads/seatools/' }
+            'Corsair' = @{ Name='Corsair SSD Toolbox'; Paths=@('C:\Program Files (x86)\Corsair\Corsair SSD Toolbox\CSSDT.exe'); Url='https://www.corsair.com/downloads' }
         }
 
         $foundTools = 0
@@ -1411,7 +1600,7 @@ function Check-SSDFirmware {
 }
 
 function Check-GPUDrivers {
-    if (-not (Should-RunPhase 'Drivers')) { return }
+    if (-not (Should-RunPhase 'Hardware')) { return }
 
     Write-Section '[11/20] Checking graphics driver versions online...'
 
@@ -1423,7 +1612,7 @@ function Check-GPUDrivers {
 
     try {
         Write-Host '  Detecting graphics hardware...' -ForegroundColor Gray
-        $gpus = Get-CimInstance -ClassName Win32_VideoController
+        $gpus = (Get-SystemInventoryCached).GPUs
         $physicalGpu = $null
 
         foreach ($gpu in $gpus) {
@@ -1513,11 +1702,12 @@ function Update-MicrosoftStoreApps {
     }
 
     $commandPresent = $false
-    if (Get-Command 'winget' -ErrorAction SilentlyContinue) {
+    if ($script:Capabilities.ContainsKey('winget') -and $script:Capabilities['winget']) {
         $commandPresent = $true
         try {
             Write-Host '  Listing winget sources...' -ForegroundColor Gray
-            winget source list
+            $sourceResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('source','list')
+            if (-not $sourceResult.Success) { throw ('winget source list failed: ' + $sourceResult.Error) }
             Write-Ok 'winget source list completed'
             Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Success' -Details 'winget source list completed'
         } catch {
@@ -1584,10 +1774,10 @@ function Update-WSLDistros {
     $commandPresent = Invoke-IfCommandExists -CommandName 'wsl' -MissingMessage 'wsl not found (skipped)' -Action {
         try {
             Write-Host '  Updating WSL components...' -ForegroundColor Gray
-            & wsl --update 2>$null
-            $actions.Add([pscustomobject]@{ Name='WSL update'; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-Ok 'WSL components updated' }
-            else { Write-Err ('WSL update failed (exit code ' + $LASTEXITCODE + ')') }
+            $r = Invoke-CommandWithRetry -FilePath 'wsl' -Arguments @('--update') -MaxAttempts $NetworkRetryCount
+            $actions.Add([pscustomobject]@{ Name='WSL update'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
+            if ($r.Success) { Write-Ok 'WSL components updated' }
+            else { Write-Err ('WSL update failed: ' + $(if ($r.Error) { $r.Error } else { 'exit code ' + $r.ExitCode })) }
         } catch {
             Write-Err ('WSL update failed: ' + $_)
             $actions.Add([pscustomobject]@{ Name='WSL'; Success=$false; ExitCode=$null }) | Out-Null
@@ -1630,18 +1820,18 @@ function Update-DefenderSignatures {
         }
 
         Write-Host '  Updating Windows Defender signatures...' -ForegroundColor Gray
-        & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        $defenderResult = Invoke-CommandWithRetry -FilePath "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Arguments @('-SignatureUpdate') -MaxAttempts $NetworkRetryCount
+        if ($defenderResult.Success) {
             Write-Ok 'Windows Defender signatures updated'
             Add-SectionResult -Name 'Defender Signatures' -Status 'Success' -Details 'Signatures updated successfully'
-        } elseif ($LASTEXITCODE -eq 2) {
+        } elseif ($defenderResult.ExitCode -eq 2) {
             Write-Warn 'Windows Defender signature update encountered a network error (exit code 2)'
             Write-Host '  This is often a transient issue with Windows Update servers.' -ForegroundColor Gray
             Write-Host '  Signatures may still be reasonably current.' -ForegroundColor Gray
             Add-SectionResult -Name 'Defender Signatures' -Status 'ExpectedLimit' -Details 'Network error with Windows Update servers (exit code 2)'
         } else {
-            Write-Err ('Windows Defender signature update failed (exit code ' + $LASTEXITCODE + ')')
-            Add-SectionResult -Name 'Defender Signatures' -Status 'Failed' -Details ('Exit code: ' + $LASTEXITCODE)
+            Write-Err ('Windows Defender signature update failed (exit code ' + $defenderResult.ExitCode + ')')
+            Add-SectionResult -Name 'Defender Signatures' -Status 'Failed' -Details ('Exit code: ' + $defenderResult.ExitCode)
         }
     } catch {
         Write-Err ('Windows Defender signature update failed: ' + $_)
@@ -1670,8 +1860,9 @@ function Update-OllamaModels {
             $models = @()
             $modelsOverallSuccess = $false
             
-            $models = & ollama list 2>$null
-            $modelsOverallSuccess = ($LASTEXITCODE -eq 0)
+            $modelListResult = Invoke-TimedExternalCommand -FilePath 'ollama' -Arguments @('list')
+            $models = $modelListResult.Output -split "`r?`n"
+            $modelsOverallSuccess = $modelListResult.Success
             
             if ($modelsOverallSuccess -and $models) {
                 $modelList = @($models | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -1682,10 +1873,10 @@ function Update-OllamaModels {
                         if (-not [string]::IsNullOrWhiteSpace($modelName)) {
                             Write-Host "    Pulling latest for $modelName..." -ForegroundColor Gray
                             Write-Host "    Downloading model updates..." -ForegroundColor Gray
-                            & ollama pull $modelName 2>$null
-                            $actions.Add([pscustomobject]@{ Name=$modelName; Success=($LASTEXITCODE -eq 0); ExitCode=$LASTEXITCODE }) | Out-Null
-                            if ($LASTEXITCODE -eq 0) { Write-Ok "Ollama model '$modelName' updated" }
-                            else { Write-Err ("Ollama model '$modelName' update failed (exit code " + $LASTEXITCODE + ")") }
+                            $pullResult = Invoke-CommandWithRetry -FilePath 'ollama' -Arguments @('pull',$modelName) -MaxAttempts $NetworkRetryCount
+                            $actions.Add([pscustomobject]@{ Name=$modelName; Success=$pullResult.Success; ExitCode=$pullResult.ExitCode }) | Out-Null
+                            if ($pullResult.Success) { Write-Ok "Ollama model '$modelName' updated" }
+                            else { Write-Err ("Ollama model '$modelName' update failed (exit code " + $pullResult.ExitCode + ")") }
                         }
                     }
                 } else {
@@ -1735,38 +1926,45 @@ function Update-Apt {
     $commandPresent = Invoke-IfCommandExists -CommandName 'wsl' -MissingMessage 'wsl not found (skipped)' -Action {
         try {
             Write-Host '  Checking for apt in WSL...' -ForegroundColor Gray
-            Write-Host '  Scanning WSL distributions...' -ForegroundColor Gray
-            $distros = & wsl --list 2>$null
+            $listResult = Invoke-TimedExternalCommand -FilePath 'wsl' -Arguments @('--list','--quiet') -TimeoutSeconds 60
+            $distroList = if ($listResult.Success) { @($listResult.Output -split "`r?`n" | ForEach-Object { $_.Trim([char]0).Trim() } | Where-Object { $_ }) } else { @() }
+            $jobs = @()
+            foreach ($distro in $distroList) {
+                $jobs += Start-Job -ScriptBlock {
+                    param($DistroName)
+                    & wsl.exe --distribution $DistroName -- which apt 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ Distro=$DistroName; HasApt=$false; UpdateExit=$null; UpgradeExit=$null } }
+                    & wsl.exe --distribution $DistroName --user root -- bash -lc 'DEBIAN_FRONTEND=noninteractive apt-get update' 2>&1 | Out-Null
+                    $updateExit = $LASTEXITCODE
+                    $upgradeExit = $null
+                    if ($updateExit -eq 0) {
+                        & wsl.exe --distribution $DistroName --user root -- bash -lc 'DEBIAN_FRONTEND=noninteractive apt-get upgrade -y' 2>&1 | Out-Null
+                        $upgradeExit = $LASTEXITCODE
+                    }
+                    [pscustomobject]@{ Distro=$DistroName; HasApt=$true; UpdateExit=$updateExit; UpgradeExit=$upgradeExit }
+                } -ArgumentList $distro
+            }
+            if ($jobs.Count -gt 0) { $null = Wait-Job -Job $jobs -Timeout $CommandTimeoutSeconds }
             $aptFound = $false
-            if ($LASTEXITCODE -eq 0 -and $distros) {
-                $distroList = @($distros | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { ($_ -split '\s+')[0].Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-                foreach ($distro in $distroList) {
-                    & wsl --distribution $distro -- which apt 2>$null | Out-Null
-                    if ($LASTEXITCODE -eq 0) {
+            foreach ($job in $jobs) {
+                if ($job.State -ne 'Completed') {
+                    Stop-Job -Job $job -ErrorAction SilentlyContinue
+                    $actions.Add([pscustomobject]@{ Name='WSL distro timeout'; Success=$false; ExitCode=$null }) | Out-Null
+                } else {
+                    $item = Receive-Job -Job $job -ErrorAction SilentlyContinue
+                    if ($item -and $item.HasApt) {
                         $aptFound = $true
-                        Write-Host "  apt found in WSL distro '$distro', updating packages..." -ForegroundColor Cyan
-                        Write-Host '    Running apt update...' -ForegroundColor Gray
-                        & wsl --distribution $distro -- bash -c "sudo apt update" 2>$null
-                        $updateSuccess = ($LASTEXITCODE -eq 0)
-                        $actions.Add([pscustomobject]@{ Name='apt update'; Success=$updateSuccess; ExitCode=$LASTEXITCODE }) | Out-Null
-
+                        $updateSuccess = ($item.UpdateExit -eq 0)
+                        $actions.Add([pscustomobject]@{ Name=($item.Distro + ' apt update'); Success=$updateSuccess; ExitCode=$item.UpdateExit }) | Out-Null
                         if ($updateSuccess) {
-                            Write-Host '    Running apt upgrade...' -ForegroundColor Gray
-                            & wsl --distribution $distro -- bash -c "sudo apt upgrade -y" 2>$null
-                            $upgradeSuccess = ($LASTEXITCODE -eq 0)
-                            $actions.Add([pscustomobject]@{ Name='apt upgrade'; Success=$upgradeSuccess; ExitCode=$LASTEXITCODE }) | Out-Null
-
-                            if ($upgradeSuccess) {
-                                Write-Ok 'apt packages updated'
-                            } else {
-                                Write-Err ('apt upgrade failed (exit code ' + $LASTEXITCODE + ')')
-                            }
-                        } else {
-                            Write-Err ('apt update failed (exit code ' + $LASTEXITCODE + ')')
+                            $upgradeSuccess = ($item.UpgradeExit -eq 0)
+                            $actions.Add([pscustomobject]@{ Name=($item.Distro + ' apt upgrade'); Success=$upgradeSuccess; ExitCode=$item.UpgradeExit }) | Out-Null
                         }
-                        break
+                        if ($updateSuccess -and $item.UpgradeExit -eq 0) { Write-Ok ("apt packages updated in '$($item.Distro)'") }
+                        else { Write-Err ("apt update failed in '$($item.Distro)'") }
                     }
                 }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
             }
             if (-not $aptFound) {
                 Write-Host '  apt not found in any WSL distro (skipped)' -ForegroundColor Gray
@@ -1819,6 +2017,133 @@ function Update-PowerShellHelp {
     }
 }
 
+function Get-PackageVersionSnapshot {
+    param([string]$Stage, [string]$Step)
+    $providers = @(
+        @{ Name='winget'; File='winget'; Args=@('list','--accept-source-agreements') },
+        @{ Name='pip'; File='python'; Args=@('-m','pip','list','--format=json') },
+        @{ Name='chocolatey'; File='choco'; Args=@('list','--local-only','--limit-output') },
+        @{ Name='npm'; File='npm'; Args=@('list','-g','--depth=0','--json') },
+        @{ Name='dotnet-tools'; File='dotnet'; Args=@('tool','list','--global') },
+        @{ Name='cargo'; File='cargo'; Args=@('install','--list') },
+        @{ Name='ollama'; File='ollama'; Args=@('list') }
+    )
+    $captured = @{}
+    foreach ($provider in $providers) {
+        if (-not ($script:Capabilities.ContainsKey($provider.File) -and $script:Capabilities[$provider.File])) { continue }
+        $result = Invoke-TimedExternalCommand -FilePath $provider.File -Arguments $provider.Args -TimeoutSeconds ([math]::Min(120,$CommandTimeoutSeconds))
+        $captured[$provider.Name] = [pscustomobject]@{ ExitCode=$result.ExitCode; Output=$result.Output }
+    }
+    $snapshot = [pscustomobject]@{ Timestamp=(Get-Date).ToString('o'); Step=$Step; Stage=$Stage; Providers=$captured }
+    $script:VersionSnapshots.Add($snapshot) | Out-Null
+    # Persist on every capture so interrupted/rebooted runs retain the last
+    # complete before/after record instead of waiting for finalization.
+    $versionPath = Join-Path $script:SnapshotRoot ('package-versions-' + $script:RunStamp + '.json')
+    $script:VersionSnapshots | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $versionPath -Encoding UTF8
+    return $snapshot
+}
+
+function Show-WhatNeedsUpdatingReport {
+    Write-Section '[REPORT] Available updates (no changes will be made)...'
+    $checks = @(
+        @{ Name='WinGet'; File='winget'; Args=@('upgrade','--accept-source-agreements') },
+        @{ Name='Python/pip'; File='python'; Args=@('-m','pip','list','--outdated','--format=columns') },
+        @{ Name='Chocolatey'; File='choco'; Args=@('outdated','--limit-output') },
+        @{ Name='npm'; File='npm'; Args=@('outdated','-g') },
+        @{ Name='dotnet tools'; File='dotnet'; Args=@('tool','list','--global') },
+        @{ Name='Windows Update'; File='powershell.exe'; Args=@('-NoProfile','-Command','Get-WindowsUpdate -MicrosoftUpdate -IgnoreReboot | Select-Object Title,KB,Size | Format-Table -AutoSize') }
+    )
+    $foundAny = $false
+    foreach ($check in $checks) {
+        if ($check.Name -eq 'Windows Update' -and -not (Get-Command Get-WindowsUpdate -ErrorAction SilentlyContinue)) { continue }
+        if ($check.Name -ne 'Windows Update' -and -not ($script:Capabilities.ContainsKey($check.File) -and $script:Capabilities[$check.File])) { continue }
+        Write-Host ('  ' + $check.Name + ':') -ForegroundColor Cyan
+        $result = Invoke-CommandWithRetry -FilePath $check.File -Arguments $check.Args -MaxAttempts $NetworkRetryCount -TimeoutSeconds ([math]::Min(300,$CommandTimeoutSeconds))
+        if ($result.Output) {
+            Write-Host $result.Output
+            $foundAny = $true
+        } elseif ($result.Success) {
+            Write-Host '    No updates reported.' -ForegroundColor Green
+        } else {
+            Write-Warn ('Check failed: ' + $(if ($result.Error) { $result.Error } else { 'exit ' + $result.ExitCode }))
+        }
+    }
+    Add-SectionResult -Name 'What Needs Updating' -Status 'Audit' -Details $(if ($foundAny) { 'Available-update output shown above' } else { 'No providers reported available updates' })
+}
+
+function Save-ResumeState {
+    param([string]$LastCompletedStep)
+    if ($AuditOnly) { return }
+    if (-not (Test-Path $script:StateRoot)) { New-Item -ItemType Directory -Path $script:StateRoot -Force | Out-Null }
+    if ($LastCompletedStep -and $script:CompletedSteps -notcontains $LastCompletedStep) { $script:CompletedSteps.Add($LastCompletedStep) | Out-Null }
+    [pscustomobject]@{
+        ScriptVersion=$script:ScriptVersion
+        Updated=(Get-Date).ToString('o')
+        Mode=$Mode
+        Categories=$script:SelectedCategories
+        CompletedSteps=@($script:CompletedSteps)
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:ResumeFile -Encoding UTF8
+}
+
+function Import-ResumeState {
+    if (-not $Resume -or -not (Test-Path $script:ResumeFile)) { return }
+    try {
+        $state = Get-Content -LiteralPath $script:ResumeFile -Raw | ConvertFrom-Json
+        foreach ($step in @($state.CompletedSteps)) { $script:CompletedSteps.Add([string]$step) | Out-Null }
+        if ($state.Categories) { $script:SelectedCategories = @($state.Categories) }
+        Write-Info ('Resuming after completed step: ' + $(if ($script:CompletedSteps.Count) { $script:CompletedSteps[$script:CompletedSteps.Count - 1] } else { 'none' }))
+    } catch {
+        Write-Warn ('Resume state could not be read; starting normally: ' + $_)
+    }
+}
+
+function Invoke-UpdateStep {
+    param([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][scriptblock]$Action, [string]$Phase, [switch]$CaptureVersions)
+    if ($Phase -and -not (Should-RunPhase $Phase)) { return }
+    if ($Resume -and $script:CompletedSteps -contains $Name) {
+        Write-Info "Resume: skipping completed step '$Name'"
+        return
+    }
+    if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage Before -Step $Name }
+    & $Action
+    if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage After -Step $Name }
+    Save-ResumeState -LastCompletedStep $Name
+}
+
+function Initialize-HardwareWebCache {
+    if ($SkipWebLookup -or $AuditOnly -or -not (Should-RunPhase 'Hardware')) { return }
+    $inventory = Get-SystemInventoryCached
+    $urls = New-Object System.Collections.Generic.List[string]
+    $urls.Add('https://www.nvidia.com/en-us/drivers/') | Out-Null
+    if ($inventory.BaseBoard.Manufacturer -match 'ASRock') {
+        $urls.Add('https://pg.asrock.com/support/index.asp?cat=BIOS') | Out-Null
+        $urls.Add('https://pg-asrock-com.translate.goog/support/index.asp?cat=BIOS&_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en') | Out-Null
+    }
+
+    Write-Host '  Fetching independent hardware data sources concurrently...' -ForegroundColor Gray
+    $jobs = @()
+    foreach ($uri in @($urls | Select-Object -Unique)) {
+        $jobs += Start-Job -ScriptBlock {
+            param($RequestUri,$Retries)
+            for ($attempt=1; $attempt -le $Retries; $attempt++) {
+                try {
+                    $response = Invoke-WebRequest -Uri $RequestUri -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+                    return [pscustomobject]@{ Uri=$RequestUri; Success=$true; Content=$response.Content }
+                } catch {
+                    if ($attempt -lt $Retries) { Start-Sleep -Seconds ([math]::Min(30,[math]::Pow(2,$attempt-1))) }
+                    else { return [pscustomobject]@{ Uri=$RequestUri; Success=$false; Content=$null } }
+                }
+            }
+        } -ArgumentList $uri,$NetworkRetryCount
+    }
+    $null = Wait-Job -Job $jobs -Timeout ([math]::Min($CommandTimeoutSeconds,120))
+    foreach ($job in $jobs) {
+        $item = Receive-Job -Job $job -ErrorAction SilentlyContinue
+        if ($item -and $item.Success) { $script:WebResponseCache[$item.Uri] = [pscustomobject]@{ Content=$item.Content } }
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Finish-Up {
     Write-Section '[19/20] Final summary...'
 
@@ -1829,6 +2154,12 @@ function Finish-Up {
     Write-Host ('  Run duration: ' + [int]$duration.TotalMinutes + ' min ' + $duration.Seconds + ' sec') -ForegroundColor Gray
     Write-Host ('  Pending reboot at start: ' + $script:Context.PendingRebootAtStart) -ForegroundColor Gray
     Write-Host ('  Pending reboot at end: ' + $script:Context.PendingRebootAtEnd) -ForegroundColor Gray
+
+    if (-not $AuditOnly -and $script:VersionSnapshots.Count -gt 0) {
+        $versionPath = Join-Path $script:SnapshotRoot ('package-versions-' + $script:RunStamp + '.json')
+        $script:VersionSnapshots | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $versionPath -Encoding UTF8
+        Write-Host ('  Package versions: ' + $versionPath) -ForegroundColor Gray
+    }
 
     Write-BlankLine
 
@@ -1851,16 +2182,27 @@ function Finish-Up {
     try {
         Stop-Transcript | Out-Null
     } catch {}
+
+    $failedCount = @($script:SectionResults | Where-Object { $_.Status -eq 'Failed' }).Count
+    $script:ExitCode = if ($failedCount -gt 0) { 1 } else { 0 }
+    if (-not $AuditOnly -and $script:ExitCode -eq 0 -and -not $script:Context.PendingRebootAtEnd) {
+        Remove-Item -LiteralPath $script:ResumeFile -Force -ErrorAction SilentlyContinue
+    } elseif (-not $AuditOnly -and $script:Context.PendingRebootAtEnd) {
+        Write-Info "A reboot is pending. Re-run with -Resume to continue from the saved checkpoint."
+    }
 }
 
 function Show-UsageHints {
     Write-Section '[20/20] Usage hints...'
     Write-Host '  Examples:' -ForegroundColor Gray
-    Write-Host '    .\update.ps1' -ForegroundColor DarkGray
-    Write-Host '    .\update.ps1 -Mode Fast' -ForegroundColor DarkGray
-    Write-Host '    .\update.ps1 -Mode Full -PromptForRiskyActions' -ForegroundColor DarkGray
-    Write-Host '    .\update.ps1 -AuditOnly' -ForegroundColor DarkGray
-    Write-Host '    .\update.ps1 -Mode Drivers -SkipSteam' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -Mode Fast' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -Mode Full -PromptForRiskyActions' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -AuditOnly -NoPause' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -Mode Drivers -SkipSteam' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -WhatNeedsUpdating -NoPause' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -InteractiveMenu' -ForegroundColor DarkGray
+    Write-Host '    .\UpdateAll.ps1 -Resume' -ForegroundColor DarkGray
 }
 
 Start-Sleep -Seconds 1
@@ -1868,29 +2210,48 @@ Write-Host '========================================' -ForegroundColor Cyan
 Write-Host ('Starting System Update Script v' + $script:ScriptVersion) -ForegroundColor Cyan
 Write-Host '========================================' -ForegroundColor Cyan
 
+Select-UpdateCategories
+Import-ResumeState
 Initialize-Capabilities
-Export-InventorySnapshots
-Update-WingetPackages
-Update-PythonPackages
-Update-WindowsAndDrivers
-Update-CommonPackageManagers
-Update-DotNetAndRust
-Update-AdditionalPythonTools
-Update-Steam
-Update-VendorUtilities
-Check-BIOS
-Check-SSDFirmware
-Check-GPUDrivers
-Update-MicrosoftStoreApps
-Update-WSLDistros
-Update-DefenderSignatures
-Update-Apt
-Update-PowerShellHelp
-Update-OllamaModels
-Report-SystemState
+
+if ($WhatNeedsUpdating) {
+    Show-WhatNeedsUpdatingReport
+    Report-SystemState
+} else {
+    Invoke-UpdateStep -Name 'Inventory Snapshots' -Phase Snapshots -Action { Export-InventorySnapshots }
+    Invoke-UpdateStep -Name 'WinGet Packages' -Phase Packages -CaptureVersions -Action { Update-WingetPackages }
+    Invoke-UpdateStep -Name 'Python Packages' -Phase Packages -CaptureVersions -Action { Update-PythonPackages }
+    Invoke-UpdateStep -Name 'Windows Update' -Phase Windows -Action { Update-WindowsAndDrivers }
+    Invoke-UpdateStep -Name 'Common Package Managers' -Phase Packages -CaptureVersions -Action { Update-CommonPackageManagers }
+    Invoke-UpdateStep -Name '.NET and Rust Tooling' -Phase Tools -CaptureVersions -Action { Update-DotNetAndRust }
+    Invoke-UpdateStep -Name 'Additional Python Tools' -Phase Tools -CaptureVersions -Action { Update-AdditionalPythonTools }
+    Invoke-UpdateStep -Name 'Microsoft Store Coverage' -Phase Core -Action { Update-MicrosoftStoreApps }
+    Invoke-UpdateStep -Name 'WSL Components' -Phase Packages -Action { Update-WSLDistros }
+    Invoke-UpdateStep -Name 'Defender Signatures' -Phase Core -Action { Update-DefenderSignatures }
+    Invoke-UpdateStep -Name 'Apt Packages' -Phase Packages -Action { Update-Apt }
+    Invoke-UpdateStep -Name 'PowerShell Help' -Phase Tools -Action { Update-PowerShellHelp }
+    Invoke-UpdateStep -Name 'Ollama Models' -Phase Tools -CaptureVersions -Action { Update-OllamaModels }
+    Invoke-UpdateStep -Name 'System State' -Phase Core -Action { Report-SystemState }
+
+    # Hardware checks intentionally run last and are enabled by default.
+    Initialize-HardwareWebCache
+    Invoke-UpdateStep -Name 'Steam' -Phase Hardware -Action { Update-Steam }
+    Invoke-UpdateStep -Name 'Vendor Utilities' -Phase Hardware -Action { Update-VendorUtilities }
+    Invoke-UpdateStep -Name 'BIOS Check' -Phase Hardware -Action { Check-BIOS }
+    Invoke-UpdateStep -Name 'SSD Firmware' -Phase Hardware -Action { Check-SSDFirmware }
+    Invoke-UpdateStep -Name 'GPU Driver Check' -Phase Hardware -Action { Check-GPUDrivers }
+}
 Finish-Up
 Show-UsageHints
 
-Write-BlankLine
-Write-Host 'Press any key to exit...' -ForegroundColor Cyan
-$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+if (-not $NoPause -and [Environment]::UserInteractive) {
+    Write-BlankLine
+    Write-Host 'Press any key to exit...' -ForegroundColor Cyan
+    try {
+        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+    } catch {
+        # Hosts without RawUI (for example CI and redirected shells) must exit cleanly.
+    }
+}
+
+exit $script:ExitCode

@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory=$false)]
     [string]$RemoteUrl = "https://github.com/pizzabagel88/update_all.git",
 
-    [string]$Message = "Update System scripts to v3.1.1"
+    [string]$Message = "Update system scripts to v4.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,9 +33,12 @@ try {
     }
 
     Write-Host "Configuring remote and pushing to main..." -ForegroundColor Cyan
-    if (git remote) { git remote remove origin }
-    git remote add origin $RemoteUrl
-    git push -u origin main -f
+    if (git remote get-url origin 2>$null) {
+        git remote set-url origin $RemoteUrl
+    } else {
+        git remote add origin $RemoteUrl
+    }
+    git push -u origin main
 
     Write-Host "Push successful!" -ForegroundColor Green
 } catch {

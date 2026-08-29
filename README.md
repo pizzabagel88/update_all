@@ -1,4 +1,4 @@
-# System Update Script v3.2.0
+# System Update Script v4.1.0
 
 A comprehensive PowerShell script for updating Windows systems, package managers, and development tools.
 
@@ -30,12 +30,12 @@ Automatically updates:
 
 ### Basic Usage
 ```powershell
-.\UpdateAll_v3.ps1
+.\UpdateAll.ps1
 ```
 
 ### Run with Batch File
 ```batch
-UpdateAll_v3.bat
+UpdateAll.bat
 ```
 
 ## Parameters
@@ -56,6 +56,14 @@ UpdateAll_v3.bat
 | `SkipOllama` | Switch | `false` | Skip Ollama model updates |
 | `SkipApt` | Switch | `false` | Skip apt package updates in WSL |
 | `SkipPowerShellHelp` | Switch | `false` | Skip PowerShell help updates |
+| `SkipHardware` | Switch | `false` | Skip the final Steam, OEM, BIOS, SSD, and GPU hardware phase |
+| `InteractiveMenu` | Switch | `false` | Choose categories interactively; pressing Enter selects all |
+| `Categories` | String[] | `All` | Run selected categories: Core, Packages, Tools, Windows, Snapshots, Hardware |
+| `WhatNeedsUpdating` | Switch | `false` | Show available updates without installing anything |
+| `Resume` | Switch | `false` | Continue after the last completed checkpoint |
+| `CommandTimeoutSeconds` | Int | `1800` | Maximum runtime for each external command |
+| `NetworkRetryCount` | Int | `3` | Network attempts with exponential backoff |
+| `NoPause` | Switch | `false` | Exit without waiting for a keypress (recommended for automation) |
 | `LogRetentionDays` | Int | `30` | Number of days to retain logs and snapshots |
 
 ## Modes
@@ -63,36 +71,57 @@ UpdateAll_v3.bat
 - **All** - Runs all update sections (default)
 - **Fast** - Core, Packages, Tools, Snapshots only (skips Windows Update and drivers)
 - **Full** - Core, Packages, Tools, Windows, Snapshots (includes Windows Update but not drivers)
-- **Drivers** - Drivers, Snapshots, Core only (focused on driver updates)
+- **Drivers** - Windows, Hardware, Snapshots, and Core only
+
+Hardware checks run last and are enabled by default. Use `-SkipHardware` to omit them. The motherboard BIOS check is strictly informational: it never downloads, launches, or installs firmware.
 
 ## Examples
 
 ### Fast update (skip Windows Update)
 ```powershell
-.\UpdateAll_v3.ps1 -Mode Fast
+.\UpdateAll.ps1 -Mode Fast
 ```
 
 ### Audit only (dry run)
 ```powershell
-.\UpdateAll_v3.ps1 -AuditOnly
+.\UpdateAll.ps1 -AuditOnly -NoPause
 ```
 
 ### Skip Windows Update and vendor utilities
 ```powershell
-.\UpdateAll_v3.ps1 -SkipWindowsUpdate -SkipVendorUtilities
+.\UpdateAll.ps1 -SkipWindowsUpdate -SkipVendorUtilities
 ```
 
 ### Prompt before risky actions
 ```powershell
-.\UpdateAll_v3.ps1 -PromptForRiskyActions
+.\UpdateAll.ps1 -PromptForRiskyActions
+```
+
+### Choose categories interactively
+```powershell
+.\UpdateAll.ps1 -InteractiveMenu
+```
+
+### Report available updates without installing
+```powershell
+.\UpdateAll.ps1 -WhatNeedsUpdating -NoPause
+```
+
+### Resume an interrupted or pre-reboot run
+```powershell
+.\UpdateAll.ps1 -Resume
 ```
 
 ## Output
 
-The script creates:
+For normal (non-audit) runs, the script creates:
 - **Logs**: `Desktop\Updater\logs\update-log-{timestamp}.txt` - Detailed transcript of all operations
 - **Snapshots**: `Desktop\Updater\snapshots\inventory-{timestamp}.json` - Machine inventory and versions
 - **Winget Export**: `Desktop\Updater\snapshots\winget-export-{timestamp}.json` - Winget package list
+
+`AuditOnly` performs read-only checks and does not create, alter, or remove logs or snapshots.
+
+Package-changing phases record before/after inventories in `package-versions-{timestamp}.json`. Interrupted runs keep a checkpoint under `%LOCALAPPDATA%\UpdateAll`; use `-Resume` after interruption or reboot. A completed run exits with code `1` if any section has status `Failed`, otherwise `0`.
 
 ## Requirements
 
@@ -109,6 +138,20 @@ The script creates:
 - WinGet updates now show progress indicators listing packages being upgraded
 
 ## Version History
+
+### v4.1.0
+- Added command timeouts, network retries with exponential backoff, and failure exit codes
+- Added before/after package-version snapshots and resumable checkpoints
+- Added category selection, interactive menu, and `WhatNeedsUpdating` reporting
+- Added shared inventory caching, concurrent hardware lookups, and concurrent WSL distro updates
+- Moved optional hardware operations to the final phase and expanded OEM/GPU/SSD coverage
+- Added PSScriptAnalyzer GitHub Actions CI
+
+### v4.0.0
+- Added a true no-write `AuditOnly` mode (no logs, snapshots, or retention cleanup)
+- Added `NoPause` for automation and noninteractive runs
+- Added WSL, Defender, Ollama, apt, and PowerShell help update sections
+- Updated documentation and script naming
 
 ### v3.2.0
 - Added WSL component updates (uses wsl --update)
