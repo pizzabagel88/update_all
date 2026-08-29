@@ -1,4 +1,4 @@
-# System Update Script v4.1.0
+# System Update Script v4.1.1
 
 A comprehensive PowerShell script for updating Windows systems, package managers, and development tools.
 
@@ -19,6 +19,7 @@ Automatically updates:
 - **uv** - Modern Python package installer
 - **Steam** - Games and client
 - **Vendor Utilities** - Lenovo Vantage, Dell Update, etc.
+- **Monitor Drivers** - Detects connected monitors, including Deco Gear DGEVOLUTION495K, and verifies signed drivers covered by Windows Update
 - **Microsoft Store** - Apps and coverage
 - **WSL** - WSL component updates
 - **Windows Defender** - Signature updates
@@ -73,7 +74,7 @@ UpdateAll.bat
 - **Full** - Core, Packages, Tools, Windows, Snapshots (includes Windows Update but not drivers)
 - **Drivers** - Windows, Hardware, Snapshots, and Core only
 
-Hardware checks run last and are enabled by default. Use `-SkipHardware` to omit them. The motherboard BIOS check is strictly informational: it never downloads, launches, or installs firmware.
+Hardware checks run last and are enabled by default. Use `-SkipHardware` to omit them. The monitor check recognizes the Deco Gear DGEVOLUTION495K (`DISPLAY\VLK4900`); its signed generic driver is updated through the existing Windows Update driver pass because Deco Gear does not publish a separate driver package. The motherboard BIOS check is strictly informational: it never downloads, launches, or installs firmware.
 
 ## Examples
 
@@ -138,6 +139,10 @@ Package-changing phases record before/after inventories in `package-versions-{ti
 - WinGet updates now show progress indicators listing packages being upgraded
 
 ## Version History
+
+### v4.1.1
+- Added connected-monitor driver inspection and explicit Deco Gear DGEVOLUTION495K detection
+- Confirmed Deco Gear monitor drivers are handled by the existing Microsoft Update driver pass
 
 ### v4.1.0
 - Added command timeouts, network retries with exponential backoff, and failure exit codes

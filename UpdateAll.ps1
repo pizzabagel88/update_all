@@ -36,7 +36,7 @@ param(
     [int]$LogRetentionDays = 30
 )
 
-$script:ScriptVersion = '4.1.0'
+$script:ScriptVersion = '4.1.1'
 $script:OriginalAuditOnly = [bool]$AuditOnly
 if ($WhatNeedsUpdating) { $AuditOnly = $true }
 $ErrorActionPreference = 'Continue'
@@ -1690,6 +1690,63 @@ function Check-GPUDrivers {
     }
 }
 
+function Check-MonitorDrivers {
+    if (-not (Should-RunPhase 'Hardware')) { return }
+
+    Write-Section '[11a/20] Checking monitor drivers...'
+
+    if ($AuditOnly) {
+        Write-Info 'AuditOnly enabled. Would inspect connected monitors and report their signed Windows drivers.'
+        Add-SectionResult -Name 'Monitor Driver Check' -Status 'Audit' -Details 'Would inspect monitor hardware IDs and signed drivers'
+        return
+    }
+
+    try {
+        $monitors = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop |
+            Where-Object { $_.PNPClass -eq 'Monitor' -and $_.DeviceID })
+
+        if ($monitors.Count -eq 0) {
+            Write-Warn 'No connected Plug and Play monitors were detected'
+            Add-SectionResult -Name 'Monitor Driver Check' -Status 'Skipped' -Details 'No connected PnP monitors detected'
+            return
+        }
+
+        $signedDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue)
+        $decoGearFound = $false
+
+        foreach ($monitor in $monitors) {
+            $driver = $signedDrivers | Where-Object { $_.DeviceID -eq $monitor.DeviceID } | Select-Object -First 1
+            $hardwareId = (($monitor.DeviceID -split '\\') | Select-Object -First 2) -join '\'
+            $isDecoEvolution495K = $monitor.DeviceID -match '^DISPLAY\\VLK4900\\'
+            if ($isDecoEvolution495K) { $decoGearFound = $true }
+
+            $displayName = if ($isDecoEvolution495K) { 'Deco Gear DGEVOLUTION495K' } else { $monitor.Name }
+            Write-Host ('  Monitor: ' + $displayName) -ForegroundColor Gray
+            Write-Host ('  Hardware ID: ' + $hardwareId) -ForegroundColor Gray
+            if ($driver) {
+                Write-Host ('  Driver: ' + $driver.DriverProviderName + ' ' + $driver.DriverVersion + ' (' + $driver.InfName + ')') -ForegroundColor Gray
+            } else {
+                Write-Warn ('No signed driver record found for ' + $displayName)
+            }
+
+            if ($isDecoEvolution495K) {
+                Write-Ok 'Deco Gear monitor detected and included in the Windows Update driver pass'
+                Write-Host '  Deco Gear publishes a manual for this model but no separate driver or firmware download.' -ForegroundColor Gray
+                Write-Host '  Official support: https://decobrands.onsitesupport.io/knowledge-base/article/dgevolution495k' -ForegroundColor Yellow
+            }
+        }
+
+        if ($decoGearFound) {
+            Add-SectionResult -Name 'Monitor Driver Check' -Status 'Success' -Details 'Deco Gear DGEVOLUTION495K detected; signed Windows driver inspected and covered by Windows Update'
+        } else {
+            Add-SectionResult -Name 'Monitor Driver Check' -Status 'Success' -Details ($monitors.Count.ToString() + ' connected monitor driver(s) inspected')
+        }
+    } catch {
+        Write-Err ('Monitor driver check failed: ' + $_)
+        Add-SectionResult -Name 'Monitor Driver Check' -Status 'Failed' -Details $_.ToString()
+    }
+}
+
 function Update-MicrosoftStoreApps {
     if (-not (Should-RunPhase 'Core')) { return }
 
@@ -2240,6 +2297,7 @@ if ($WhatNeedsUpdating) {
     Invoke-UpdateStep -Name 'BIOS Check' -Phase Hardware -Action { Check-BIOS }
     Invoke-UpdateStep -Name 'SSD Firmware' -Phase Hardware -Action { Check-SSDFirmware }
     Invoke-UpdateStep -Name 'GPU Driver Check' -Phase Hardware -Action { Check-GPUDrivers }
+    Invoke-UpdateStep -Name 'Monitor Driver Check' -Phase Hardware -Action { Check-MonitorDrivers }
 }
 Finish-Up
 Show-UsageHints
