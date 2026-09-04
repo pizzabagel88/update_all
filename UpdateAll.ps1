@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-System Update Script v4.1.3
+System Update Script v4.2.0
 #>
 
 [CmdletBinding()]
@@ -21,6 +21,8 @@ param(
     [switch]$SkipOllama,
     [switch]$SkipApt,
     [switch]$SkipPowerShellHelp,
+    [switch]$SkipPowerShell7,
+    [switch]$SkipDocker,
     [switch]$SkipHardware,
     [switch]$InteractiveMenu,
     [switch]$WhatNeedsUpdating,
@@ -38,7 +40,7 @@ param(
     [int]$LogRetentionDays = 30
 )
 
-$script:ScriptVersion = '4.1.3'
+$script:ScriptVersion = '4.2.0'
 $script:OriginalAuditOnly = [bool]$AuditOnly
 if ($WhatNeedsUpdating) { $AuditOnly = $true }
 $ErrorActionPreference = 'Continue'
@@ -91,11 +93,26 @@ function Find-CommandExecutable {
 
     # Special handling for winget - search WindowsApps
     if ($CommandName -eq 'winget') {
+        $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+        if (Test-Path $aliasPath) { return $aliasPath }
         $wingetPath = Get-ChildItem -Path "C:\Program Files\WindowsApps" -Filter "winget.exe" -Recurse -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
         if ($wingetPath) {
             return $wingetPath
         }
+    }
+
+    # PowerShell 7.6+ is commonly installed as MSIX. Its App Execution Alias
+    # can be disabled even though the package and executable are present.
+    if ($CommandName -eq 'pwsh') {
+        try {
+            $pwshPackage = Get-AppxPackage -Name Microsoft.PowerShell -ErrorAction SilentlyContinue |
+                Sort-Object Version -Descending | Select-Object -First 1
+            if ($pwshPackage) {
+                $pwshPath = Join-Path $pwshPackage.InstallLocation 'pwsh.exe'
+                if (Test-Path $pwshPath) { return $pwshPath }
+            }
+        } catch {}
     }
 
     # Special handling for ollama - search common locations
@@ -510,7 +527,7 @@ function Initialize-Capabilities {
     }
 
     Write-Host '  Checking for installed commands...' -ForegroundColor Gray
-    foreach ($cmd in @('winget','python','choco','scoop','npm','pnpm','yarn','dotnet','cargo','poetry','uv','wsl','ollama')) {
+    foreach ($cmd in @('winget','python','pipx','choco','scoop','npm','pnpm','yarn','dotnet','cargo','poetry','uv','wsl','ollama','docker','pwsh')) {
         $cmdPath = Find-CommandExecutable -CommandName $cmd
         if ($cmdPath) {
             $script:Capabilities[$cmd] = $true
@@ -749,7 +766,7 @@ function Update-WingetPackages {
     if ($total -eq 0) {
         Add-SectionResult -Name 'WinGet Packages' -Status 'Failed' -Details 'winget present, but no actions were tracked'
     } elseif ($failures -eq 0 -and $deferred -gt 0) {
-        Add-SectionResult -Name 'WinGet Packages' -Status 'ExpectedLimit' -Details ($deferred.ToString() + ' package(s) deferred because the application is running; all other actions succeeded')
+        Add-SectionResult -Name 'WinGet Packages' -Status 'ExpectedLimit' -Details ($deferred.ToString() + ' package(s) deferred because they were running or not applicable; all other actions succeeded')
     } elseif ($failures -eq 0) {
         Add-SectionResult -Name 'WinGet Packages' -Status 'Success' -Details ($successes.ToString() + '/' + $total + ' actions succeeded')
     } elseif ($successes -gt 0) {
@@ -780,7 +797,31 @@ function Update-PythonPackages {
             Errors          = New-Object System.Collections.Generic.List[string]
             HadRetries      = $false
             OutdatedCount   = 0
+            HealthWarnings  = New-Object System.Collections.Generic.List[string]
         }
+
+        Write-Host '  Checking Python environment health...' -ForegroundColor Gray
+        $pipCheck = Invoke-TimedExternalCommand -FilePath 'python' -Arguments @('-m','pip','check') -TimeoutSeconds ([math]::Min(120,$CommandTimeoutSeconds)) -Activity 'pip dependency check'
+        if ($pipCheck.Success) {
+            Write-Ok 'Python dependency check passed'
+        } else {
+            $detail = (($pipCheck.Output + "`n" + $pipCheck.Error).Trim())
+            if (-not $detail) { $detail = 'pip check failed' }
+            Write-Warn ('Python dependency issues detected: ' + $detail)
+            $result.HealthWarnings.Add('pip dependency check reported issues') | Out-Null
+        }
+        try {
+            $invalidDistributions = @(Get-ChildItem -Path @(
+                (Join-Path $env:APPDATA 'Python\Python*\site-packages\~*'),
+                (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*\Lib\site-packages\~*')
+            ) -Force -ErrorAction SilentlyContinue)
+            if ($invalidDistributions.Count -gt 0) {
+                $names = ($invalidDistributions | Select-Object -ExpandProperty Name -Unique) -join ', '
+                Write-Warn "Invalid pip distribution remnants detected: $names"
+                Write-Host '  These are reported only; remove them manually after confirming no install is active.' -ForegroundColor DarkGray
+                $result.HealthWarnings.Add("invalid distribution remnants: $names") | Out-Null
+            }
+        } catch {}
 
         try {
             Write-Host '  Upgrading pip...' -ForegroundColor Gray
@@ -824,29 +865,34 @@ function Update-PythonPackages {
                         $packages = @($parsed)
                     }
 
-                    $toUpdate = $packages | Where-Object {
+                    $toUpdate = @($packages | Where-Object {
                         $_ -and
                         $_.PSObject.Properties.Match('name').Count -gt 0 -and
                         -not [string]::IsNullOrWhiteSpace([string]$_.name)
-                    } | ForEach-Object { [string]$_.name }
+                    })
 
                     $result.OutdatedCount = $toUpdate.Count
 
                     if ($toUpdate.Count -eq 0) {
                         Write-Ok 'No outdated Python packages found'
                     } else {
-                        Write-Host ("  Updating $($toUpdate.Count) packages in batch...") -ForegroundColor Gray
-                        # Update all packages in a single pip call for better performance
-                        $batchResult = Invoke-CommandWithRetry -FilePath 'python' -Arguments (@('-m','pip','install','--upgrade') + $toUpdate) -MaxAttempts $NetworkRetryCount
-                        if ($batchResult.Success) {
-                            $result.UpdatedPackages = $toUpdate.Count
-                            Write-Ok ("Python packages updated: $($toUpdate.Count)")
-                        } else {
-                            Write-Err "Batch Python package update failed. Attempting individual updates..."
-                            foreach ($pkgName in $toUpdate) {
-                                $packageResult = Invoke-CommandWithRetry -FilePath 'python' -Arguments @('-m','pip','install','--upgrade',$pkgName) -MaxAttempts $NetworkRetryCount
-                                if ($packageResult.Success) { $result.UpdatedPackages++ }
-                                else { $result.Errors.Add("Failed: $pkgName") }
+                        Write-Host ("  Updating $($toUpdate.Count) packages with dependency validation...") -ForegroundColor Gray
+                        foreach ($package in $toUpdate) {
+                            $pkgName = [string]$package.name
+                            $oldVersion = [string]$package.version
+                            $packageResult = Invoke-CommandWithRetry -FilePath 'python' -Arguments @('-m','pip','install','--upgrade',$pkgName) -MaxAttempts $NetworkRetryCount
+                            if (-not $packageResult.Success) {
+                                $result.Errors.Add("Failed: $pkgName") | Out-Null
+                                continue
+                            }
+                            $validation = Invoke-TimedExternalCommand -FilePath 'python' -Arguments @('-m','pip','check') -TimeoutSeconds ([math]::Min(120,$CommandTimeoutSeconds)) -Activity "dependency validation after $pkgName"
+                            if ($validation.Success) {
+                                $result.UpdatedPackages++
+                                Write-Ok "$pkgName updated without dependency conflicts"
+                            } else {
+                                Write-ExpectedWarn "$pkgName update introduced a dependency conflict; restoring $oldVersion."
+                                $rollback = Invoke-TimedExternalCommand -FilePath 'python' -Arguments @('-m','pip','install','--force-reinstall',("$pkgName==$oldVersion")) -Activity "rollback $pkgName"
+                                if (-not $rollback.Success) { $result.Errors.Add("Rollback failed: $pkgName") | Out-Null }
                             }
                         }
                     }
@@ -860,7 +906,33 @@ function Update-PythonPackages {
             $result.Errors.Add('Python package update exception') | Out-Null
         }
 
+        # Report final health, not transient problems that a package operation
+        # repaired or safely rolled back during this run.
+        $result.HealthWarnings.Clear()
+        $finalInvalidDistributions = @(Get-ChildItem -Path @(
+            (Join-Path $env:APPDATA 'Python\Python*\site-packages\~*'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*\Lib\site-packages\~*')
+        ) -Force -ErrorAction SilentlyContinue)
+        if ($finalInvalidDistributions.Count -gt 0) {
+            $finalNames = ($finalInvalidDistributions | Select-Object -ExpandProperty Name -Unique) -join ', '
+            $result.HealthWarnings.Add("invalid distribution remnants: $finalNames") | Out-Null
+        }
+        $finalPipCheck = Invoke-TimedExternalCommand -FilePath 'python' -Arguments @('-m','pip','check') -TimeoutSeconds ([math]::Min(120,$CommandTimeoutSeconds)) -Activity 'final pip dependency check'
+        if ($finalPipCheck.Success) {
+            Write-Ok 'Final Python dependency check passed'
+        } else {
+            $result.HealthWarnings.Add('final pip dependency check reported issues') | Out-Null
+            Write-Warn (($finalPipCheck.Output + "`n" + $finalPipCheck.Error).Trim())
+        }
+
         $script:PythonSectionResult = $result
+    }
+
+    if ($script:Capabilities['pipx']) {
+        Write-Host '  Updating pipx-managed applications...' -ForegroundColor Gray
+        $pipxResult = Invoke-TimedExternalCommand -FilePath 'pipx' -Arguments @('upgrade-all') -Activity 'pipx applications'
+        if ($pipxResult.Success) { Write-Ok 'pipx-managed applications updated' }
+        else { Write-Warn ('pipx update failed: ' + $(if ($pipxResult.Error) { $pipxResult.Error } else { 'exit ' + $pipxResult.ExitCode })) }
     }
 
     if (-not $commandPresent) {
@@ -876,14 +948,15 @@ function Update-PythonPackages {
         return
     }
 
-    if ($result.PipUpdated -and $result.CheckSucceeded -and $result.Errors.Count -eq 0) {
+    if ($result.PipUpdated -and $result.CheckSucceeded -and $result.Errors.Count -eq 0 -and $result.HealthWarnings.Count -eq 0) {
         if ($result.HadRetries) {
             Add-SectionResult -Name 'Python Packages' -Status 'Success' -Details ('pip updated after transient retries; package updates applied: ' + $result.UpdatedPackages)
         } else {
             Add-SectionResult -Name 'Python Packages' -Status 'Success' -Details ('pip updated; package updates applied: ' + $result.UpdatedPackages)
         }
-    } elseif (($result.PipUpdated -or $result.CheckSucceeded) -and $result.Errors.Count -gt 0) {
-        Add-SectionResult -Name 'Python Packages' -Status 'Partial' -Details (($result.Errors -join '; ') + '; packages updated: ' + $result.UpdatedPackages)
+    } elseif ($result.PipUpdated -or $result.CheckSucceeded) {
+        $issues = @($result.Errors) + @($result.HealthWarnings)
+        Add-SectionResult -Name 'Python Packages' -Status 'Partial' -Details (($issues -join '; ') + '; packages updated: ' + $result.UpdatedPackages)
     } else {
         Add-SectionResult -Name 'Python Packages' -Status 'Failed' -Details 'python present, but pip update and package enumeration failed'
     }
@@ -1550,10 +1623,29 @@ function Check-SSDFirmware {
 
         Write-Host ('  Found ' + $disks.Count + ' internal drive(s)') -ForegroundColor Gray
         $ssdVendors = @{}
+        $storageHealthIssues = New-Object System.Collections.Generic.List[string]
         foreach ($disk in $disks) {
             $vendor = ($disk.Model -replace '\s+', ' ').Trim()
             if ($vendor -match '^([A-Za-z]+)') { $vendor = $Matches[1] }
             Write-Host ('  Drive: ' + $disk.Model + ' (' + $disk.MediaType + ', ' + [math]::Round($disk.Size/1GB) + ' GB, ' + $disk.InterfaceType + ')' ) -ForegroundColor Gray
+        }
+
+        Write-Host '  Reading storage reliability counters...' -ForegroundColor Gray
+        try {
+            foreach ($physicalDisk in @(Get-PhysicalDisk -ErrorAction Stop)) {
+                $counter = $physicalDisk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+                if (-not $counter) { continue }
+                $summary = @()
+                if ($null -ne $counter.Temperature) { $summary += "temperature $($counter.Temperature) C" }
+                if ($null -ne $counter.Wear) { $summary += "wear $($counter.Wear)%" }
+                if ($null -ne $counter.ReadErrorsTotal) { $summary += "read errors $($counter.ReadErrorsTotal)" }
+                if ($null -ne $counter.WriteErrorsTotal) { $summary += "write errors $($counter.WriteErrorsTotal)" }
+                Write-Host ("  Health: $($physicalDisk.FriendlyName) - " + $(if ($summary.Count) { $summary -join ', ' } else { 'no counters reported' })) -ForegroundColor Gray
+                if (($counter.Temperature -as [int]) -ge 70) { $storageHealthIssues.Add("$($physicalDisk.FriendlyName) temperature is $($counter.Temperature) C") | Out-Null }
+                if (($counter.ReadErrorsUncorrected -as [long]) -gt 0 -or ($counter.WriteErrorsUncorrected -as [long]) -gt 0) { $storageHealthIssues.Add("$($physicalDisk.FriendlyName) reports uncorrected errors") | Out-Null }
+            }
+        } catch {
+            Write-Warn ('Storage reliability counters unavailable: ' + $_.Exception.Message)
         }
 
         $vendorTools = @{
@@ -1567,10 +1659,12 @@ function Check-SSDFirmware {
             'SanDisk' = @{ Name='SanDisk Dashboard'; Paths=@('C:\Program Files\SanDisk\SSD Dashboard\SanDisk SSD Dashboard.exe'); Url='https://support-en.sandisk.com/app/products/downloads/softwaredownloads' }
             'Seagate' = @{ Name='SeaTools'; Paths=@('C:\Program Files\Seagate\SeaTools5\SeaTools.exe'); Url='https://www.seagate.com/support/downloads/seatools/' }
             'Corsair' = @{ Name='Corsair SSD Toolbox'; Paths=@('C:\Program Files (x86)\Corsair\Corsair SSD Toolbox\CSSDT.exe'); Url='https://www.corsair.com/downloads' }
+            'TEAMGROUP|TEAM' = @{ Name='TEAMGROUP S.M.A.R.T. Tool'; Paths=@('C:\Program Files (x86)\SMART_Tool_TG\SMART_Tool_TG.exe','C:\Program Files\SMART_Tool_TG\SMART_Tool_TG.exe'); Url='https://www.teamgroupinc.com/en/support/download/' }
         }
 
         $foundTools = 0
         $launchedTools = 0
+        $deferredTools = 0
         $missingLinks = @()
 
         foreach ($disk in $disks) {
@@ -1594,6 +1688,11 @@ function Check-SSDFirmware {
             
             if ($hit) {
                 $foundTools++
+                if (-not $script:Context.IsAdmin) {
+                    Write-ExpectedWarn ($tool.Name + ' is installed, but its GUI requires elevation; launch deferred.')
+                    $deferredTools++
+                    continue
+                }
                 try {
                     Write-Host ('  Found ' + $tool.Name + '. Launching...') -ForegroundColor Gray
                     Start-Process -FilePath $hit -WindowStyle Minimized
@@ -1617,8 +1716,13 @@ function Check-SSDFirmware {
             }
         }
 
-        if ($foundTools -eq 0) {
+        if ($storageHealthIssues.Count -gt 0) {
+            foreach ($issue in $storageHealthIssues) { Write-Warn $issue }
+            Add-SectionResult -Name 'SSD Firmware' -Status 'Partial' -Details ($storageHealthIssues -join '; ')
+        } elseif ($foundTools -eq 0) {
             Add-SectionResult -Name 'SSD Firmware' -Status 'Skipped' -Details 'No vendor SSD firmware tools found'
+        } elseif ($deferredTools -gt 0 -and $launchedTools -eq 0) {
+            Add-SectionResult -Name 'SSD Firmware' -Status 'ExpectedLimit' -Details "$deferredTools vendor tool(s) found; elevation required to launch"
         } elseif ($launchedTools -eq $foundTools) {
             Add-SectionResult -Name 'SSD Firmware' -Status 'Success' -Details ($launchedTools.ToString() + '/' + $foundTools + ' vendor tools launched')
         } elseif ($launchedTools -gt 0) {
@@ -2017,21 +2121,33 @@ function Update-Apt {
         try {
             Write-Host '  Checking for apt in WSL...' -ForegroundColor Gray
             $listResult = Invoke-TimedExternalCommand -FilePath 'wsl' -Arguments @('--list','--quiet') -TimeoutSeconds 60
-            $distroList = if ($listResult.Success) { @($listResult.Output -split "`r?`n" | ForEach-Object { $_.Trim([char]0).Trim() } | Where-Object { $_ }) } else { @() }
+            $distroList = if ($listResult.Success) {
+                @($listResult.Output -split "`r?`n" | ForEach-Object { $_.Trim([char]0).Trim() } |
+                    Where-Object { $_ -and $_ -notmatch '^(docker-desktop|docker-desktop-data)$' })
+            } else { @() }
+            if ($listResult.Success -and $distroList.Count -eq 0) {
+                Write-Host '  No user WSL distributions found; internal Docker distributions are excluded.' -ForegroundColor Gray
+            }
             $jobs = @()
             foreach ($distro in $distroList) {
                 $jobs += Start-Job -ScriptBlock {
                     param($DistroName)
-                    & wsl.exe --distribution $DistroName -- which apt 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ Distro=$DistroName; HasApt=$false; UpdateExit=$null; UpgradeExit=$null } }
-                    & wsl.exe --distribution $DistroName --user root -- bash -lc 'DEBIAN_FRONTEND=noninteractive apt-get update' 2>&1 | Out-Null
-                    $updateExit = $LASTEXITCODE
-                    $upgradeExit = $null
-                    if ($updateExit -eq 0) {
-                        & wsl.exe --distribution $DistroName --user root -- bash -lc 'DEBIAN_FRONTEND=noninteractive apt-get upgrade -y' 2>&1 | Out-Null
-                        $upgradeExit = $LASTEXITCODE
+                    $manager = $null
+                    $updateCommand = $null
+                    foreach ($candidate in @(
+                        @{ Name='apt'; Command='DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y' },
+                        @{ Name='dnf'; Command='dnf upgrade -y' },
+                        @{ Name='yum'; Command='yum update -y' },
+                        @{ Name='pacman'; Command='pacman -Syu --noconfirm' },
+                        @{ Name='zypper'; Command='zypper --non-interactive update' }
+                    )) {
+                        & wsl.exe --distribution $DistroName -- sh -lc "command -v $($candidate.Name)" 2>$null | Out-Null
+                        if ($LASTEXITCODE -eq 0) { $manager=$candidate.Name; $updateCommand=$candidate.Command; break }
                     }
-                    [pscustomobject]@{ Distro=$DistroName; HasApt=$true; UpdateExit=$updateExit; UpgradeExit=$upgradeExit }
+                    if (-not $manager) { return [pscustomobject]@{ Distro=$DistroName; Manager=$null; ExitCode=$null } }
+                    & wsl.exe --distribution $DistroName --user root -- sh -lc $updateCommand 2>&1 | Out-Null
+                    $updateExit = $LASTEXITCODE
+                    [pscustomobject]@{ Distro=$DistroName; Manager=$manager; ExitCode=$updateExit }
                 } -ArgumentList $distro
             }
             if ($jobs.Count -gt 0) { $null = Wait-Job -Job $jobs -Timeout $CommandTimeoutSeconds }
@@ -2042,23 +2158,18 @@ function Update-Apt {
                     $actions.Add([pscustomobject]@{ Name='WSL distro timeout'; Success=$false; ExitCode=$null }) | Out-Null
                 } else {
                     $item = Receive-Job -Job $job -ErrorAction SilentlyContinue
-                    if ($item -and $item.HasApt) {
+                    if ($item -and $item.Manager) {
                         $aptFound = $true
-                        $updateSuccess = ($item.UpdateExit -eq 0)
-                        $actions.Add([pscustomobject]@{ Name=($item.Distro + ' apt update'); Success=$updateSuccess; ExitCode=$item.UpdateExit }) | Out-Null
-                        if ($updateSuccess) {
-                            $upgradeSuccess = ($item.UpgradeExit -eq 0)
-                            $actions.Add([pscustomobject]@{ Name=($item.Distro + ' apt upgrade'); Success=$upgradeSuccess; ExitCode=$item.UpgradeExit }) | Out-Null
-                        }
-                        if ($updateSuccess -and $item.UpgradeExit -eq 0) { Write-Ok ("apt packages updated in '$($item.Distro)'") }
-                        else { Write-Err ("apt update failed in '$($item.Distro)'") }
+                        $updateSuccess = ($item.ExitCode -eq 0)
+                        $actions.Add([pscustomobject]@{ Name=($item.Distro + ' ' + $item.Manager); Success=$updateSuccess; ExitCode=$item.ExitCode }) | Out-Null
+                        if ($updateSuccess) { Write-Ok ("$($item.Manager) packages updated in '$($item.Distro)'") }
+                        else { Write-Err ("$($item.Manager) update failed in '$($item.Distro)' (exit $($item.ExitCode))") }
                     }
                 }
                 Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
             }
             if (-not $aptFound) {
-                Write-Host '  apt not found in any WSL distro (skipped)' -ForegroundColor Gray
-                Write-Host '  Note: Some WSL distros like docker-desktop do not include apt' -ForegroundColor Gray
+                Write-Host '  No supported package manager found in any user WSL distro (skipped)' -ForegroundColor Gray
             }
         } catch {
             Write-Err ('apt update failed: ' + $_)
@@ -2067,7 +2178,7 @@ function Update-Apt {
     }
 
     if (-not $commandPresent) {
-        Add-SectionResult -Name 'Apt Packages' -Status 'Skipped' -Details 'wsl not installed or apt not available'
+        Add-SectionResult -Name 'Apt Packages' -Status 'Skipped' -Details 'wsl not installed or no supported distro package manager available'
         return
     }
 
@@ -2075,7 +2186,7 @@ function Update-Apt {
     $successes = @($actions | Where-Object { $_.Success }).Count
 
     if ($total -eq 0) {
-        Add-SectionResult -Name 'Apt Packages' -Status 'Skipped' -Details 'apt not available in WSL'
+        Add-SectionResult -Name 'Apt Packages' -Status 'Skipped' -Details 'No user distro with a supported package manager'
     } elseif ($successes -eq $total) {
         Add-SectionResult -Name 'Apt Packages' -Status 'Success' -Details ($successes.ToString() + '/' + $total + ' apt operations succeeded')
     } elseif ($successes -gt 0) {
@@ -2107,6 +2218,111 @@ function Update-PowerShellHelp {
     }
 }
 
+function Update-PowerShellPlatform {
+    if (-not (Should-RunPhase 'Tools') -or $SkipPowerShell7) { return }
+
+    Write-Section '[16a/20] Updating PowerShell platform and resources...'
+    if ($AuditOnly) {
+        Write-Info 'AuditOnly enabled. Would install/update PowerShell 7 and update installed PowerShell resources.'
+        Add-SectionResult -Name 'PowerShell Platform' -Status 'Audit' -Details 'Would maintain PowerShell 7 and installed resources'
+        return
+    }
+
+    $actions = New-Object System.Collections.Generic.List[object]
+    if (-not $script:Capabilities['pwsh']) {
+        if ($script:Capabilities['winget']) {
+            Write-Host '  PowerShell 7 is not installed; installing the stable release with WinGet...' -ForegroundColor Gray
+            $install = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('install','--id','Microsoft.PowerShell','--exact','--source','winget','--accept-source-agreements','--accept-package-agreements','--silent') -Activity 'PowerShell 7 installation'
+            $alreadyCurrent = ($install.Output + $install.Error) -match 'existing package already installed|No available upgrade|No newer package versions'
+            $pwshPath = Find-CommandExecutable -CommandName 'pwsh'
+            $available = [bool]$pwshPath
+            $actions.Add([pscustomobject]@{ Name='PowerShell 7 install'; Success=($available -and ($install.Success -or $alreadyCurrent)) }) | Out-Null
+            if ($available -and ($install.Success -or $alreadyCurrent)) {
+                if ($install.Success) { Write-Ok 'PowerShell 7 installed' } else { Write-Ok 'PowerShell 7 is already installed and current' }
+                $script:Capabilities['pwsh']=$true
+                $script:CommandPaths['pwsh']=$pwshPath
+            } else {
+                $detail = ($install.Output + "`n" + $install.Error).Trim()
+                Write-Err ('PowerShell 7 installation failed: ' + $(if ($detail) { $detail } else { 'exit ' + $install.ExitCode }))
+            }
+        } else {
+            Write-Warn 'PowerShell 7 is absent and WinGet is unavailable.'
+            $actions.Add([pscustomobject]@{ Name='PowerShell 7 install'; Success=$false }) | Out-Null
+        }
+    } else {
+        Write-Host '  Checking PowerShell 7 for updates...' -ForegroundColor Gray
+        $upgrade = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','--id','Microsoft.PowerShell','--exact','--source','winget','--accept-source-agreements','--accept-package-agreements','--silent') -Activity 'PowerShell 7 update'
+        $alreadyCurrent = ($upgrade.Output + $upgrade.Error) -match 'No available upgrade|No newer package versions|No applicable upgrade'
+        $actions.Add([pscustomobject]@{ Name='PowerShell 7 update'; Success=($upgrade.Success -or $alreadyCurrent) }) | Out-Null
+        if ($upgrade.Success) { Write-Ok 'PowerShell 7 updated' }
+        elseif ($alreadyCurrent) { Write-Ok 'PowerShell 7 is current' }
+        else { Write-Warn ('PowerShell 7 update check failed: ' + $upgrade.Error) }
+    }
+
+    if ($script:Capabilities['pwsh']) {
+        Write-Host '  Updating installed PowerShell resources...' -ForegroundColor Gray
+        $resourceScript = 'Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue; Get-InstalledModule -ErrorAction SilentlyContinue | ForEach-Object { try { Update-Module -Name $_.Name -Force -ErrorAction Stop } catch { Write-Warning ("Could not update " + $_.Name + ": " + $_.Exception.Message) } }'
+        $resources = Invoke-TimedExternalCommand -FilePath 'pwsh' -Arguments @('-NoProfile','-Command',$resourceScript) -Activity 'PowerShell resources'
+        $actions.Add([pscustomobject]@{ Name='PowerShell resources'; Success=$resources.Success }) | Out-Null
+        if ($resources.Output) { Write-Host $resources.Output }
+        if ($resources.Success) { Write-Ok 'PowerShell resources checked' } else { Write-Warn ('PowerShell resource update failed: ' + $resources.Error) }
+    }
+
+    $successes = @($actions | Where-Object Success).Count
+    if ($actions.Count -eq 0) { Add-SectionResult -Name 'PowerShell Platform' -Status 'Skipped' -Details 'No maintenance action available' }
+    elseif ($successes -eq $actions.Count) { Add-SectionResult -Name 'PowerShell Platform' -Status 'Success' -Details "$successes/$($actions.Count) actions succeeded" }
+    elseif ($successes -gt 0) { Add-SectionResult -Name 'PowerShell Platform' -Status 'Partial' -Details "$successes/$($actions.Count) actions succeeded" }
+    else { Add-SectionResult -Name 'PowerShell Platform' -Status 'Failed' -Details 'PowerShell maintenance failed' }
+}
+
+function Update-DockerDesktop {
+    if (-not (Should-RunPhase 'Tools') -or $SkipDocker) { return }
+
+    Write-Section '[16b/20] Checking Docker Desktop...'
+    if ($AuditOnly) {
+        Write-Info 'AuditOnly enabled. Would check Docker Desktop status and use its native updater when available.'
+        Add-SectionResult -Name 'Docker Desktop' -Status 'Audit' -Details 'Would check status and native updates'
+        return
+    }
+    if (-not $script:Capabilities['docker']) {
+        Add-SectionResult -Name 'Docker Desktop' -Status 'Skipped' -Details 'Docker CLI not installed'
+        return
+    }
+
+    $dockerService = Get-Service -Name 'com.docker.service' -ErrorAction SilentlyContinue
+    $dockerProcess = Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+    if (($dockerService -and $dockerService.Status -ne 'Running') -and -not $dockerProcess) {
+        Write-Info 'Docker Desktop is stopped; native update check skipped because WinGet already provides update coverage.'
+        Add-SectionResult -Name 'Docker Desktop' -Status 'Success' -Details 'Daemon stopped; update covered by WinGet'
+        return
+    }
+    $status = Invoke-TimedExternalCommand -FilePath 'docker' -Arguments @('desktop','status') -TimeoutSeconds 30 -Activity 'Docker Desktop status'
+    if ($status.Output) { Write-Host $status.Output }
+    if (-not $status.Success) { Write-Info 'Docker Desktop is stopped; update availability can still be checked.' }
+
+    $check = Invoke-TimedExternalCommand -FilePath 'docker' -Arguments @('desktop','update','--check-only') -TimeoutSeconds 120 -Activity 'Docker Desktop update check'
+    $combined = ($check.Output + "`n" + $check.Error).Trim()
+    if ($combined) { Write-Host $combined }
+    if (-not $check.Success) {
+        Write-ExpectedWarn 'The installed Docker CLI does not support a successful native update check; WinGet coverage remains active.'
+        Add-SectionResult -Name 'Docker Desktop' -Status 'ExpectedLimit' -Details 'Native update check unavailable; covered by WinGet'
+        return
+    }
+    if ($combined -match '(?i)(update is available|new version available)') {
+        $update = Invoke-TimedExternalCommand -FilePath 'docker' -Arguments @('desktop','update','--quiet') -Activity 'Docker Desktop native update'
+        if ($update.Success) {
+            Write-Ok 'Docker Desktop updated with its native updater'
+            Add-SectionResult -Name 'Docker Desktop' -Status 'Success' -Details 'Native update applied'
+        } else {
+            Write-Err ('Docker Desktop native update failed: ' + $update.Error)
+            Add-SectionResult -Name 'Docker Desktop' -Status 'Failed' -Details 'Native updater failed'
+        }
+    } else {
+        Write-Ok 'Docker Desktop is current'
+        Add-SectionResult -Name 'Docker Desktop' -Status 'Success' -Details $(if ($status.Success) { 'Current and running' } else { 'Current; daemon stopped' })
+    }
+}
+
 function Get-PackageVersionSnapshot {
     param([string]$Stage, [string]$Step)
     Write-Info ("Capturing $Stage package-version snapshot for '$Step'...")
@@ -2120,6 +2336,7 @@ function Get-PackageVersionSnapshot {
         @{ Name='ollama'; File='ollama'; Args=@('list') }
     )
     $captured = @{}
+    $providerJobs = @()
     foreach ($provider in $providers) {
         if (-not ($script:Capabilities.ContainsKey($provider.File) -and $script:Capabilities[$provider.File])) {
             Write-Host ("  Snapshot provider '$($provider.Name)' is unavailable; skipping.") -ForegroundColor DarkGray
@@ -2129,8 +2346,35 @@ function Get-PackageVersionSnapshot {
             Write-Host "  Snapshot provider 'dotnet-tools' requires an SDK; runtime-only installation detected, skipping." -ForegroundColor DarkGray
             continue
         }
-        $activity = "$Stage snapshot: $($provider.Name)"
-        $result = Invoke-TimedExternalCommand -FilePath $provider.File -Arguments $provider.Args -TimeoutSeconds ([math]::Min($SnapshotCommandTimeoutSeconds,$CommandTimeoutSeconds)) -Activity $activity
+        $executable = if ($script:CommandPaths.ContainsKey($provider.File)) { $script:CommandPaths[$provider.File] } else { $provider.File }
+        Write-Info ("Starting $Stage snapshot provider '$($provider.Name)' concurrently")
+        $job = Start-Job -ScriptBlock {
+            param($ProviderName,$Executable,$CommandArguments)
+            try {
+                $output = (& $Executable @CommandArguments 2>&1 | Out-String).TrimEnd()
+                $code = $LASTEXITCODE
+                if ($null -eq $code) { $code = 0 }
+                [pscustomobject]@{ Name=$ProviderName; Success=($code -eq 0); ExitCode=$code; Output=$output; Error='' }
+            } catch {
+                [pscustomobject]@{ Name=$ProviderName; Success=$false; ExitCode=$null; Output=''; Error=$_.Exception.Message }
+            }
+        } -ArgumentList @($provider.Name,$executable,(,$provider.Args))
+        $providerJobs += [pscustomobject]@{ Provider=$provider; Job=$job }
+    }
+    if ($providerJobs.Count -gt 0) {
+        Write-Info ("Waiting for $($providerJobs.Count) independent snapshot providers (shared timeout: ${SnapshotCommandTimeoutSeconds}s)...")
+        $null = Wait-Job -Job @($providerJobs.Job) -Timeout ([math]::Min($SnapshotCommandTimeoutSeconds,$CommandTimeoutSeconds))
+    }
+    foreach ($entry in $providerJobs) {
+        $provider = $entry.Provider
+        if ($entry.Job.State -eq 'Completed') {
+            $result = Receive-Job -Job $entry.Job -ErrorAction SilentlyContinue | Select-Object -Last 1
+        } else {
+            Stop-Job -Job $entry.Job -ErrorAction SilentlyContinue
+            $result = [pscustomobject]@{ Success=$false; TimedOut=$true; ExitCode=$null; Output=''; Error="Timed out after $SnapshotCommandTimeoutSeconds seconds" }
+        }
+        Remove-Job -Job $entry.Job -Force -ErrorAction SilentlyContinue
+        if (-not $result.PSObject.Properties['TimedOut']) { $result | Add-Member -NotePropertyName TimedOut -NotePropertyValue $false }
         if (-not $result.Success) {
             $reason = if ($result.TimedOut) { 'timed out' } elseif ($result.Error) { $result.Error } else { "exit $($result.ExitCode)" }
             Write-Warn ("Package-version provider '$($provider.Name)' failed: $reason. Continuing with the remaining providers.")
@@ -2202,16 +2446,14 @@ function Import-ResumeState {
 }
 
 function Invoke-UpdateStep {
-    param([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][scriptblock]$Action, [string]$Phase, [switch]$CaptureVersions)
+    param([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][scriptblock]$Action, [string]$Phase)
     if ($Phase -and -not (Should-RunPhase $Phase)) { return }
     if ($Resume -and $script:CompletedSteps -contains $Name) {
         Write-Info "Resume: skipping completed step '$Name'"
         return
     }
-    Write-Info ("Beginning step '$Name'" + $(if ($CaptureVersions -and -not $AuditOnly) { ' (a before/after version snapshot is enabled)' } else { '' }))
-    if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage Before -Step $Name }
+    Write-Info ("Beginning step '$Name'")
     & $Action
-    if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage After -Step $Name }
     Write-Info ("Saving resume checkpoint after '$Name'...")
     Save-ResumeState -LastCompletedStep $Name
     Write-Ok ("Step '$Name' finished")
@@ -2326,18 +2568,23 @@ if ($WhatNeedsUpdating) {
     Report-SystemState
 } else {
     Invoke-UpdateStep -Name 'Inventory Snapshots' -Phase Snapshots -Action { Export-InventorySnapshots }
-    Invoke-UpdateStep -Name 'WinGet Packages' -Phase Packages -CaptureVersions -Action { Update-WingetPackages }
-    Invoke-UpdateStep -Name 'Python Packages' -Phase Packages -CaptureVersions -Action { Update-PythonPackages }
+    if (-not $AuditOnly -and ((Should-RunPhase 'Packages') -or (Should-RunPhase 'Tools'))) {
+        $null = Get-PackageVersionSnapshot -Stage Initial -Step 'Full run'
+    }
+    Invoke-UpdateStep -Name 'WinGet Packages' -Phase Packages -Action { Update-WingetPackages }
+    Invoke-UpdateStep -Name 'Python Packages' -Phase Packages -Action { Update-PythonPackages }
     Invoke-UpdateStep -Name 'Windows Update' -Phase Windows -Action { Update-WindowsAndDrivers }
-    Invoke-UpdateStep -Name 'Common Package Managers' -Phase Packages -CaptureVersions -Action { Update-CommonPackageManagers }
-    Invoke-UpdateStep -Name '.NET and Rust Tooling' -Phase Tools -CaptureVersions -Action { Update-DotNetAndRust }
-    Invoke-UpdateStep -Name 'Additional Python Tools' -Phase Tools -CaptureVersions -Action { Update-AdditionalPythonTools }
+    Invoke-UpdateStep -Name 'Common Package Managers' -Phase Packages -Action { Update-CommonPackageManagers }
+    Invoke-UpdateStep -Name '.NET and Rust Tooling' -Phase Tools -Action { Update-DotNetAndRust }
+    Invoke-UpdateStep -Name 'Additional Python Tools' -Phase Tools -Action { Update-AdditionalPythonTools }
     Invoke-UpdateStep -Name 'Microsoft Store Coverage' -Phase Core -Action { Update-MicrosoftStoreApps }
     Invoke-UpdateStep -Name 'WSL Components' -Phase Packages -Action { Update-WSLDistros }
     Invoke-UpdateStep -Name 'Defender Signatures' -Phase Core -Action { Update-DefenderSignatures }
     Invoke-UpdateStep -Name 'Apt Packages' -Phase Packages -Action { Update-Apt }
     Invoke-UpdateStep -Name 'PowerShell Help' -Phase Tools -Action { Update-PowerShellHelp }
-    Invoke-UpdateStep -Name 'Ollama Models' -Phase Tools -CaptureVersions -Action { Update-OllamaModels }
+    Invoke-UpdateStep -Name 'PowerShell Platform' -Phase Tools -Action { Update-PowerShellPlatform }
+    Invoke-UpdateStep -Name 'Docker Desktop' -Phase Tools -Action { Update-DockerDesktop }
+    Invoke-UpdateStep -Name 'Ollama Models' -Phase Tools -Action { Update-OllamaModels }
     Invoke-UpdateStep -Name 'System State' -Phase Core -Action { Report-SystemState }
 
     # Hardware checks intentionally run last and are enabled by default.
@@ -2348,6 +2595,9 @@ if ($WhatNeedsUpdating) {
     Invoke-UpdateStep -Name 'SSD Firmware' -Phase Hardware -Action { Check-SSDFirmware }
     Invoke-UpdateStep -Name 'GPU Driver Check' -Phase Hardware -Action { Check-GPUDrivers }
     Invoke-UpdateStep -Name 'Monitor Driver Check' -Phase Hardware -Action { Check-MonitorDrivers }
+    if (-not $AuditOnly -and ((Should-RunPhase 'Packages') -or (Should-RunPhase 'Tools'))) {
+        $null = Get-PackageVersionSnapshot -Stage Final -Step 'Full run'
+    }
 }
 Finish-Up
 Show-UsageHints

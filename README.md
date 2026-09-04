@@ -1,6 +1,8 @@
-# System Update Script v4.1.3
+# System Update Script v4.2.0
 
 A comprehensive PowerShell script for updating Windows systems, package managers, and development tools.
+
+Version 4.2.0 adds concurrent run-boundary snapshots, dependency-safe Python updates, PowerShell 7/resource maintenance, native Docker Desktop checks, multi-distribution WSL package updates, and storage reliability reporting.
 
 ## Features
 
@@ -57,6 +59,8 @@ UpdateAll.bat
 | `SkipOllama` | Switch | `false` | Skip Ollama model updates |
 | `SkipApt` | Switch | `false` | Skip apt package updates in WSL |
 | `SkipPowerShellHelp` | Switch | `false` | Skip PowerShell help updates |
+| `SkipPowerShell7` | Switch | `false` | Skip PowerShell 7 installation/update and PowerShell resource updates |
+| `SkipDocker` | Switch | `false` | Skip Docker Desktop health and update checks |
 | `SkipHardware` | Switch | `false` | Skip the final Steam, OEM, BIOS, SSD, and GPU hardware phase |
 | `InteractiveMenu` | Switch | `false` | Choose categories interactively; pressing Enter selects all |
 | `Categories` | String[] | `All` | Run selected categories: Core, Packages, Tools, Windows, Snapshots, Hardware |
