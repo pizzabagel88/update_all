@@ -1,4 +1,4 @@
-# System Update Script v4.1.1
+# System Update Script v4.1.3
 
 A comprehensive PowerShell script for updating Windows systems, package managers, and development tools.
 
@@ -63,6 +63,7 @@ UpdateAll.bat
 | `WhatNeedsUpdating` | Switch | `false` | Show available updates without installing anything |
 | `Resume` | Switch | `false` | Continue after the last completed checkpoint |
 | `CommandTimeoutSeconds` | Int | `1800` | Maximum runtime for each external command |
+| `SnapshotCommandTimeoutSeconds` | Int | `30` | Maximum runtime for each package-version snapshot probe |
 | `NetworkRetryCount` | Int | `3` | Network attempts with exponential backoff |
 | `NoPause` | Switch | `false` | Exit without waiting for a keypress (recommended for automation) |
 | `LogRetentionDays` | Int | `30` | Number of days to retain logs and snapshots |

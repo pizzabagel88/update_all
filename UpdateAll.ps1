@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-System Update Script v4.0.0
+System Update Script v4.1.3
 #>
 
 [CmdletBinding()]
@@ -29,6 +29,8 @@ param(
     [string[]]$Categories = @('All'),
     [ValidateRange(10,86400)]
     [int]$CommandTimeoutSeconds = 1800,
+    [ValidateRange(5,300)]
+    [int]$SnapshotCommandTimeoutSeconds = 30,
     [ValidateRange(1,10)]
     [int]$NetworkRetryCount = 3,
     [switch]$NoPause,
@@ -36,7 +38,7 @@ param(
     [int]$LogRetentionDays = 30
 )
 
-$script:ScriptVersion = '4.1.1'
+$script:ScriptVersion = '4.1.3'
 $script:OriginalAuditOnly = [bool]$AuditOnly
 if ($WhatNeedsUpdating) { $AuditOnly = $true }
 $ErrorActionPreference = 'Continue'
@@ -47,6 +49,7 @@ $script:SectionResults = New-Object System.Collections.Generic.List[object]
 $script:Capabilities = @{}
 $script:CommandPaths = @{}
 $script:InventoryCache = $null
+$script:DotNetSdkPresent = $null
 $script:WebResponseCache = @{}
 $script:VersionSnapshots = New-Object System.Collections.Generic.List[object]
 $script:SelectedCategories = @($Categories)
@@ -180,7 +183,8 @@ function Invoke-TimedExternalCommand {
     param(
         [Parameter(Mandatory=$true)][string]$FilePath,
         [string[]]$Arguments = @(),
-        [int]$TimeoutSeconds = $CommandTimeoutSeconds
+        [int]$TimeoutSeconds = $CommandTimeoutSeconds,
+        [string]$Activity = ''
     )
 
     if ($script:CommandPaths.ContainsKey($FilePath)) {
@@ -211,16 +215,34 @@ function Invoke-TimedExternalCommand {
     $process.StartInfo = $psi
 
     try {
+        $displayName = if ($Activity) { $Activity } else { $FilePath }
+        Write-Info ("Starting $displayName (timeout: ${TimeoutSeconds}s, executable: $actualPath)")
         if (-not $process.Start()) { throw "Could not start $FilePath" }
+        Write-Host ("  [PID $($process.Id)] $displayName is running...") -ForegroundColor DarkGray
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            try { $process.Kill() } catch {}
-            $process.WaitForExit()
+        $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+        $nextAnnouncement = 15
+        while (-not $process.WaitForExit(1000)) {
+            if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
+            if ($stopwatch.Elapsed.TotalSeconds -ge $nextAnnouncement) {
+                Write-Info ("Still waiting for $displayName (PID $($process.Id), $([int]$stopwatch.Elapsed.TotalSeconds)s elapsed)...")
+                $nextAnnouncement += 15
+            }
+        }
+        if (-not $process.HasExited) {
+            Write-Warn ("$displayName exceeded its ${TimeoutSeconds}s timeout; terminating PID $($process.Id) and its child processes")
+            try {
+                & $env:SystemRoot\System32\taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
+            } catch {
+                try { $process.Kill() } catch {}
+            }
+            $null = $process.WaitForExit(5000)
             return [pscustomobject]@{ Success=$false; TimedOut=$true; ExitCode=$null; Output=''; Error="Timed out after $TimeoutSeconds seconds" }
         }
         $stdout = $stdoutTask.Result
         $stderr = $stderrTask.Result
+        Write-Info ("Finished $displayName (exit $($process.ExitCode), $([math]::Round($stopwatch.Elapsed.TotalSeconds,1))s)")
         return [pscustomobject]@{
             Success = ($process.ExitCode -eq 0)
             TimedOut = $false
@@ -344,13 +366,16 @@ function Invoke-IfCommandExists {
 }
 
 function Test-DotNetSdkInstalled {
+    if ($null -ne $script:DotNetSdkPresent) { return [bool]$script:DotNetSdkPresent }
     try {
         $dotnetSdk = & dotnet --list-sdks 2>$null
-        if ($LASTEXITCODE -ne 0) { return $false }
-        if (-not $dotnetSdk) { return $false }
+        if ($LASTEXITCODE -ne 0) { $script:DotNetSdkPresent = $false; return $false }
+        if (-not $dotnetSdk) { $script:DotNetSdkPresent = $false; return $false }
         $sdkLines = @($dotnetSdk | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        return ($sdkLines.Count -gt 0)
+        $script:DotNetSdkPresent = ($sdkLines.Count -gt 0)
+        return [bool]$script:DotNetSdkPresent
     } catch {
+        $script:DotNetSdkPresent = $false
         return $false
     }
 }
@@ -676,7 +701,9 @@ function Update-WingetPackages {
                 foreach ($line in $packageLines) {
                     # Parse from the stable right-hand columns. WinGet may leave
                     # only one space before the ID when the display name is long.
-                    $match = [regex]::Match($line, '^(.+?)\s+(\S+\.\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$')
+                    # IDs from the Microsoft Store are product IDs such as
+                    # XP89DCGQ3K6VLD and do not necessarily contain a dot.
+                    $match = [regex]::Match($line, '^(.+?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$')
                     if (-not $match.Success) {
                         Write-Warn ("Could not parse WinGet package row; skipped: $line")
                         continue
@@ -693,9 +720,15 @@ function Update-WingetPackages {
                     Write-Host ("  Updating $packageName ($packageId)...") -ForegroundColor Gray
                     $packageResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','--id',$packageId,'--exact','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent')
                     if ($packageResult.Output) { Write-Host $packageResult.Output }
-                    if ($packageResult.Success) { Write-Ok "$packageName updated" }
-                    else { Write-Err ("$packageName update failed (exit $($packageResult.ExitCode))") }
-                    $actions.Add([pscustomobject]@{ Name=$packageName; Success=$packageResult.Success; Deferred=$false; ExitCode=$packageResult.ExitCode }) | Out-Null
+                    $notApplicable = ($packageResult.Output + $packageResult.Error) -match 'No applicable upgrade found|does not apply to your system or requirements'
+                    if ($packageResult.Success) {
+                        Write-Ok "$packageName updated"
+                    } elseif ($notApplicable) {
+                        Write-ExpectedWarn "$packageName has a newer catalog version, but it is not applicable to this system."
+                    } else {
+                        Write-Err ("$packageName update failed (exit $($packageResult.ExitCode))")
+                    }
+                    $actions.Add([pscustomobject]@{ Name=$packageName; Success=($packageResult.Success -or $notApplicable); Deferred=$notApplicable; ExitCode=$packageResult.ExitCode }) | Out-Null
                 }
             } else {
                 Write-Host '  No packages available for upgrade' -ForegroundColor Green
@@ -1508,7 +1541,7 @@ function Check-SSDFirmware {
     }
 
     try {
-        $disks = (Get-SystemInventoryCached).Disks | Where-Object { $_.MediaType -match 'SSD|Fixed' }
+        $disks = @((Get-SystemInventoryCached).Disks | Where-Object { $_.MediaType -match 'SSD|Fixed' })
         if (-not $disks) {
             Write-Warn 'No internal SSDs detected'
             Add-SectionResult -Name 'SSD Firmware' -Status 'Skipped' -Details 'No internal SSDs detected'
@@ -2076,6 +2109,7 @@ function Update-PowerShellHelp {
 
 function Get-PackageVersionSnapshot {
     param([string]$Stage, [string]$Step)
+    Write-Info ("Capturing $Stage package-version snapshot for '$Step'...")
     $providers = @(
         @{ Name='winget'; File='winget'; Args=@('list','--accept-source-agreements') },
         @{ Name='pip'; File='python'; Args=@('-m','pip','list','--format=json') },
@@ -2087,9 +2121,21 @@ function Get-PackageVersionSnapshot {
     )
     $captured = @{}
     foreach ($provider in $providers) {
-        if (-not ($script:Capabilities.ContainsKey($provider.File) -and $script:Capabilities[$provider.File])) { continue }
-        $result = Invoke-TimedExternalCommand -FilePath $provider.File -Arguments $provider.Args -TimeoutSeconds ([math]::Min(120,$CommandTimeoutSeconds))
-        $captured[$provider.Name] = [pscustomobject]@{ ExitCode=$result.ExitCode; Output=$result.Output }
+        if (-not ($script:Capabilities.ContainsKey($provider.File) -and $script:Capabilities[$provider.File])) {
+            Write-Host ("  Snapshot provider '$($provider.Name)' is unavailable; skipping.") -ForegroundColor DarkGray
+            continue
+        }
+        if ($provider.Name -eq 'dotnet-tools' -and -not (Test-DotNetSdkInstalled)) {
+            Write-Host "  Snapshot provider 'dotnet-tools' requires an SDK; runtime-only installation detected, skipping." -ForegroundColor DarkGray
+            continue
+        }
+        $activity = "$Stage snapshot: $($provider.Name)"
+        $result = Invoke-TimedExternalCommand -FilePath $provider.File -Arguments $provider.Args -TimeoutSeconds ([math]::Min($SnapshotCommandTimeoutSeconds,$CommandTimeoutSeconds)) -Activity $activity
+        if (-not $result.Success) {
+            $reason = if ($result.TimedOut) { 'timed out' } elseif ($result.Error) { $result.Error } else { "exit $($result.ExitCode)" }
+            Write-Warn ("Package-version provider '$($provider.Name)' failed: $reason. Continuing with the remaining providers.")
+        }
+        $captured[$provider.Name] = [pscustomobject]@{ ExitCode=$result.ExitCode; TimedOut=$result.TimedOut; Output=$result.Output; Error=$result.Error }
     }
     $snapshot = [pscustomobject]@{ Timestamp=(Get-Date).ToString('o'); Step=$Step; Stage=$Stage; Providers=$captured }
     $script:VersionSnapshots.Add($snapshot) | Out-Null
@@ -2097,6 +2143,7 @@ function Get-PackageVersionSnapshot {
     # complete before/after record instead of waiting for finalization.
     $versionPath = Join-Path $script:SnapshotRoot ('package-versions-' + $script:RunStamp + '.json')
     $script:VersionSnapshots | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $versionPath -Encoding UTF8
+    Write-Ok ("$Stage package-version snapshot complete for '$Step'")
     return $snapshot
 }
 
@@ -2161,10 +2208,13 @@ function Invoke-UpdateStep {
         Write-Info "Resume: skipping completed step '$Name'"
         return
     }
+    Write-Info ("Beginning step '$Name'" + $(if ($CaptureVersions -and -not $AuditOnly) { ' (a before/after version snapshot is enabled)' } else { '' }))
     if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage Before -Step $Name }
     & $Action
     if ($CaptureVersions -and -not $AuditOnly) { $null = Get-PackageVersionSnapshot -Stage After -Step $Name }
+    Write-Info ("Saving resume checkpoint after '$Name'...")
     Save-ResumeState -LastCompletedStep $Name
+    Write-Ok ("Step '$Name' finished")
 }
 
 function Initialize-HardwareWebCache {
