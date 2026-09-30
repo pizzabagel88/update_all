@@ -1,15 +1,12 @@
 @echo off
-:: Check for administrator privileges
-net session >nul 2>&1
-if %errorLevel% == 0 (
-    echo Running as administrator...
+setlocal
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0UpdateAll.ps1" %*
+set "EXIT_CODE=%ERRORLEVEL%"
+
+if "%EXIT_CODE%"=="0" (
+    echo Update script completed successfully.
 ) else (
-    echo This script requires administrator privileges for Windows Update and driver updates.
-    echo Please right-click and select Run as administrator.
-    echo.
-    echo Press any key to continue without admin - Windows Update will be skipped...
-    pause >nul
+    echo Update script exited with code %EXIT_CODE%.
 )
 
-powershell -ExecutionPolicy Bypass -File "%~dp0UpdateAll.ps1" -NoPause
-pause
+exit /b %EXIT_CODE%

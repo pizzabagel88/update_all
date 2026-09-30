@@ -18,6 +18,18 @@ jobs:
       - name: Analyze PowerShell scripts
         shell: pwsh
         run: |
-          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error
+          $files = @(Get-ChildItem -Path *.ps1,*.psm1; Get-ChildItem lib,tests -Recurse -File -Include *.ps1,*.psm1)
+          $results = @($files | ForEach-Object { Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error })
           $results | Format-Table -AutoSize
           if ($results) { throw "PSScriptAnalyzer found $($results.Count) issue(s)." }
+      - name: Run core helper tests
+        shell: pwsh
+        run: |
+          Save-Module Pester -RequiredVersion 5.7.1 -Path "$env:RUNNER_TEMP/test-modules" -Force
+          Import-Module "$env:RUNNER_TEMP/test-modules/Pester/5.7.1/Pester.psd1" -Force
+          Invoke-Pester ./tests -CI
+      - name: Run core helper tests on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          Import-Module "$env:RUNNER_TEMP/test-modules/Pester/5.7.1/Pester.psd1" -Force
+          Invoke-Pester ./tests -CI

@@ -66,6 +66,7 @@ UpdateAll.bat
 | `Categories` | String[] | `All` | Run selected categories: Core, Packages, Tools, Windows, Snapshots, Hardware |
 | `WhatNeedsUpdating` | Switch | `false` | Show available updates without installing anything |
 | `Resume` | Switch | `false` | Continue after the last completed checkpoint |
+| `PythonExecutable` | String | discovered `python` | Select the exact Python interpreter whose pip packages are updated |
 | `CommandTimeoutSeconds` | Int | `1800` | Maximum runtime for each external command |
 | `SnapshotCommandTimeoutSeconds` | Int | `30` | Maximum runtime for each package-version snapshot probe |
 | `NetworkRetryCount` | Int | `3` | Network attempts with exponential backoff |
@@ -127,7 +128,33 @@ For normal (non-audit) runs, the script creates:
 
 `AuditOnly` performs read-only checks and does not create, alter, or remove logs or snapshots.
 
-Package-changing phases record before/after inventories in `package-versions-{timestamp}.json`. Interrupted runs keep a checkpoint under `%LOCALAPPDATA%\UpdateAll`; use `-Resume` after interruption or reboot. A completed run exits with code `1` if any section has status `Failed`, otherwise `0`.
+When multiple Python installations are present, the script reports the exact interpreter, version, and environment it will use. Selection order is `-PythonExecutable`, the active `VIRTUAL_ENV` or `CONDA_PREFIX`, then `python` on PATH. Invalid explicit targets and broken active environments stop the run instead of selecting another Python. The selected interpreter is used for all pip operations and snapshots. Other Python installations are left alone; `pipx` remains a separate application manager.
+
+The batch launcher forwards all supplied parameters and preserves the updater's exit code. PowerShell controls the single end-of-run pause; use `UpdateAll.bat -NoPause` for automation. It uses Windows PowerShell 5.1 and reports privilege limitations through the script's preflight checks.
+
+WinGet discovery uses the installed `Microsoft.WinGet.Client` module when available. It does not install that module automatically. If structured discovery is unavailable, it parses the CLI upgrade table after its separator, preserves each package's source, and rejects malformed or truncated identities. Discovery errors are included in the section result.
+
+### Select a Python environment
+```powershell
+.\UpdateAll.ps1 -PythonExecutable 'C:\Projects\My App\.venv\Scripts\python.exe'
+.\UpdateAll.bat -AuditOnly -NoPause -PythonExecutable 'C:\Program Files\Python312\python.exe'
+```
+
+## Development
+
+`UpdateAll.ps1` owns parameters, run state, and orchestration. `UpdateAll.Core.psm1` contains the parsing and interpreter-selection helpers. The function libraries under `lib` separate runtime commands, state/snapshots, package managers, hardware checks, system updates, and discovery. They are dot-sourced so existing run context is shared; loading them does not start maintenance.
+
+CI runs PSScriptAnalyzer and Pester 5.7.1 on PowerShell 7 and Windows PowerShell 5.1. Tests cover discovery fallbacks, malformed output, Python selection, argument quoting, command timeouts, categories, checkpoints, and the batch launcher without installing updates. To run locally with Pester 5 installed:
+```powershell
+Import-Module Pester -MinimumVersion 5.7.1
+Invoke-Pester .\tests -CI
+```
+
+Package-changing phases record before/after inventories in `package-versions-{timestamp}.json`. Interrupted runs keep a checkpoint under `%LOCALAPPDATA%\UpdateAll`; use `-Resume` after interruption or reboot. Only successful steps are skipped on resume; partial, failed, skipped, and limited steps are rechecked. Legacy checkpoints without per-step outcomes are rerun. A completed run exits with code `1` if any section has status `Failed` or `Partial`, otherwise `0`.
+
+Progress numbers are calculated from the selected update steps: `[1/N]` through `[N/N]`. Preflight, version snapshots, summary, and usage hints are unnumbered. Modes, categories, skip switches, and resumed steps change the total automatically.
+
+Python validation compares each candidate with the existing dependency issues. An unrelated pre-existing conflict no longer triggers repeated rollbacks. Package upgrades and rollbacks use `--no-deps`, so a candidate needing coordinated dependency upgrades is deferred and reported. Rollbacks are validated before proceeding. Full pip errors are logged, and only recognized transient connection failures are retried. Existing dependency conflicts and `~` distribution remnants are reported with details; they are not silently removed or repaired.
 
 ## Requirements
 

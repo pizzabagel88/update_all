@@ -7,3 +7,4 @@ snapshots/
 *.tmp
 .vscode/
 *.json
+testResults.xml
