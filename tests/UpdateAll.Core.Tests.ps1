@@ -45,6 +45,11 @@ Describe 'WinGet discovery parsing' {
         $rows.Count | Should -Be 1
         $rows[0].Id | Should -Be '7zip.7zip'
     }
+    It 'accepts package IDs containing plus signs' {
+        $rows = @(ConvertFrom-WingetUpgradeOutput -Output "Name Id Version Available Source`n-------------------------------------`nNotepad++ (64-bit x64) Notepad++.Notepad++ 8.7 8.8 winget")
+        $rows.Count | Should -Be 1
+        $rows[0].Id | Should -Be 'Notepad++.Notepad++'
+    }
 }
 
 Describe 'Python target selection' {

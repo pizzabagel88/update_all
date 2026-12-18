@@ -1,7 +1,7 @@
 BeforeAll {
     $repo = Split-Path $PSScriptRoot -Parent
     Import-Module (Join-Path $repo 'UpdateAll.Core.psm1') -Force
-    foreach ($library in @('Runtime','State','Plan','Discovery','PythonUpdates')) { . (Join-Path $repo "lib/$library.ps1") }
+    foreach ($library in @('Runtime','State','Plan','Discovery','Packages','PythonUpdates')) { . (Join-Path $repo "lib/$library.ps1") }
 }
 
 Describe 'Python dependency regressions from the pasted log' {
@@ -38,6 +38,7 @@ Describe 'Python dependency regressions from the pasted log' {
         }
         Update-PythonPackages
         $script:SectionResults[0].Details | Should -Match 'Packages updated: 0; blocked/failed: 1'
+        $script:SectionResults[0].Status | Should -Be Partial
         Should -Invoke Invoke-TimedExternalCommand -Times 1 -ParameterFilter { $Arguments -contains '--force-reinstall' -and $Arguments -contains '--no-deps' -and $Arguments -contains 'filelock==1.0' }
         Should -Invoke Invoke-TimedExternalCommand -Times 1 -ParameterFilter { $Activity -eq 'validate rollback of filelock' }
     }
@@ -85,6 +86,41 @@ Describe 'Selective pip retries' {
         Mock Invoke-TimedExternalCommand { [pscustomobject]@{Success=$false;Output='';Error='ConnectionResetError';ExitCode=1} }
         (Invoke-CommandWithRetry -FilePath python -MaxAttempts 3 -RetryOnlyTransient).Attempts | Should -Be 3
         Should -Invoke Start-Sleep -Times 2
+    }
+}
+
+Describe 'pnpm environment recovery' {
+    BeforeEach {
+        $AuditOnly=$false; $NetworkRetryCount=3
+        $script:Capabilities=@{choco=$false;scoop=$false;npm=$false;pnpm=$true;yarn=$false}
+        $script:CommandPaths=@{pnpm='pnpm'}
+        $script:SectionResults=New-Object 'System.Collections.Generic.List[object]'
+        Mock Should-RunPhase { $true }
+        Mock Write-Host {}
+    }
+    It 'runs setup, refreshes environment, and updates after the global-bin PATH error' {
+        $script:pnpmProbe=0
+        Mock Invoke-TimedExternalCommand {
+            if ($Arguments[0] -eq 'bin') {
+                $script:pnpmProbe++
+                if ($script:pnpmProbe -eq 1) { return [pscustomobject]@{Success=$false;Output='';Error='configured global bin directory is not in PATH';ExitCode=1} }
+                return [pscustomobject]@{Success=$true;Output='C:\pnpm\bin';Error='';ExitCode=0}
+            }
+            [pscustomobject]@{Success=$true;Output='';Error='';ExitCode=0}
+        }
+        Mock Invoke-ExternalCommand { [pscustomobject]@{Success=$true;ExitCode=0} }
+        Update-CommonPackageManagers
+        $script:SectionResults[0].Status | Should -Be Success
+        Should -Invoke Invoke-TimedExternalCommand -Times 1 -ParameterFilter { $Arguments[0] -eq 'setup' }
+        Should -Invoke Invoke-TimedExternalCommand -Times 2 -ParameterFilter { $Arguments[0] -eq 'bin' }
+        Should -Invoke Invoke-ExternalCommand -Times 1 -ParameterFilter { $RetryOnlyTransient }
+    }
+    It 'reports an unrecoverable setup error without attempting the update' {
+        Mock Invoke-TimedExternalCommand { [pscustomobject]@{Success=$false;Output='';Error='configured global bin directory is not in PATH';ExitCode=1} }
+        Mock Invoke-ExternalCommand { throw 'must not update' }
+        Update-CommonPackageManagers
+        $script:SectionResults[0].Status | Should -Be Failed
+        Should -Invoke Invoke-ExternalCommand -Times 0
     }
 }
 

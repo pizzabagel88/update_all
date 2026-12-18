@@ -29,6 +29,7 @@ function Update-PythonPackages {
     }
     $python = $script:PythonTarget
     $issues = New-Object 'System.Collections.Generic.List[string]'
+    $blockedDetails = New-Object 'System.Collections.Generic.List[string]'
     $updated = 0
     $blocked = 0
     $pipReady = $false
@@ -66,7 +67,8 @@ function Update-PythonPackages {
             $reason = if (-not $install.Success) { Get-CommandFailureDetail $install } elseif ($validationError) { $validationError } else { $newIssues -join '; ' }
             Write-Warn ("${name}: $reason")
             $blocked++
-            $issues.Add("${name}: $reason")
+            if (-not $install.Success -or $validationError) { $issues.Add("${name}: $reason") }
+            else { $blockedDetails.Add("${name}: $reason") }
             Write-Info ("Restoring $name==$($package.version) without changing dependencies.")
             $rollback = Invoke-TimedExternalCommand -FilePath $python -Arguments @('-m','pip','install','--force-reinstall','--no-deps',("$name==$($package.version)")) -Activity "rollback $name"
             if (-not $rollback.Success) { throw ("Rollback failed for ${name}: " + (Get-CommandFailureDetail $rollback)) }
@@ -90,8 +92,9 @@ function Update-PythonPackages {
         $pipx = Invoke-TimedExternalCommand -FilePath pipx -Arguments @('upgrade-all') -Activity 'pipx applications'
         if (-not $pipx.Success) { $issues.Add('pipx update: ' + (Get-CommandFailureDetail $pipx)) }
     }
-    $status = if ($issues.Count -eq 0) { 'Success' } elseif ($pipReady) { 'Partial' } else { 'Failed' }
+    $status = if ($issues.Count -gt 0) { $(if ($pipReady) { 'Partial' } else { 'Failed' }) } elseif ($blockedDetails.Count -gt 0) { 'ExpectedLimit' } else { 'Success' }
     $detail = "Packages updated: $updated; blocked/failed: $blocked"
+    if ($blockedDetails.Count) { $detail += '; Incompatible upgrades deferred: ' + ($blockedDetails -join '; ') }
     if ($issues.Count) { $detail += '; ' + ($issues -join '; '); Write-Warn $detail }
     Add-SectionResult -Name 'Python Packages' -Status $status -Details $detail
 }

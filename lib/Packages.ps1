@@ -27,51 +27,22 @@ function Update-WingetPackages {
         else { Write-Warn ('WinGet/App Installer check returned exit ' + $r2.ExitCode) }
         $actions.Add([pscustomobject]@{ Name='App Installer check'; Success=$appInstallerSuccess; Deferred=$false; ExitCode=$r2.ExitCode }) | Out-Null
 
-        Write-Host '  Checking for available package upgrades...' -ForegroundColor Gray
-        $discovery = Get-WingetUpgradeDiscovery
-        if ($discovery.Success) {
-            $packageRows = @($discovery.Packages)
-            $packageCount = $packageRows.Count
-            if ($packageCount -gt 0) {
-                Write-Host "  Found $packageCount packages available for upgrade:" -ForegroundColor Cyan
-                foreach ($packageRow in $packageRows) {
-                    Write-Host ("    - {0} ({1})" -f $packageRow.Name,$packageRow.Id) -ForegroundColor Gray
-                }
-                Write-Host '  Upgrading packages individually so one installer cannot block the rest...' -ForegroundColor Cyan
-
-                foreach ($packageRow in $packageRows) {
-                    $packageName = [string]$packageRow.Name
-                    $packageId = [string]$packageRow.Id
-                    if ([string]::IsNullOrWhiteSpace($packageId)) {
-                        Write-Warn ("WinGet JSON row has no package ID; skipped: $packageName")
-                        continue
-                    }
-
-                    if ($packageId -eq 'Microsoft.VisualStudioCode' -and (Get-Process -Name 'Code' -ErrorAction SilentlyContinue)) {
-                        Write-Warn 'Visual Studio Code is running; its update is deferred until Code is closed.'
-                        $actions.Add([pscustomobject]@{ Name=$packageName; Success=$true; Deferred=$true; ExitCode=$null }) | Out-Null
-                        continue
-                    }
-
-                    Write-Host ("  Updating $packageName ($packageId)...") -ForegroundColor Gray
-                    $packageResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','--id',$packageId,'--exact','--source',$packageRow.Source,'--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent')
-                    if ($packageResult.Output) { Write-Host $packageResult.Output }
-                    $notApplicable = ($packageResult.Output + $packageResult.Error) -match 'No applicable upgrade found|does not apply to your system or requirements'
-                    if ($packageResult.Success) {
-                        Write-Ok "$packageName updated"
-                    } elseif ($notApplicable) {
-                        Write-ExpectedWarn "$packageName has a newer catalog version, but it is not applicable to this system."
-                    } else {
-                        Write-Err ("$packageName update failed (exit $($packageResult.ExitCode))")
-                    }
-                    $actions.Add([pscustomobject]@{ Name=$packageName; Success=($packageResult.Success -or $notApplicable); Deferred=$notApplicable; ExitCode=$packageResult.ExitCode }) | Out-Null
-                }
-            } else {
-                Write-Host '  No packages available for upgrade' -ForegroundColor Green
-            }
+        Write-Host '  Updating every installed package offered by WinGet...' -ForegroundColor Cyan
+        # Use WinGet's native all-packages operation. Its redirected text table can
+        # truncate long IDs, so parsing that table and replaying IDs is not safe.
+        $upgradeResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('upgrade','--all','--include-unknown','--accept-source-agreements','--accept-package-agreements','--silent','--disable-interactivity') -Activity 'WinGet all-package update'
+        if ($upgradeResult.Output) { Write-Host $upgradeResult.Output }
+        $nothingToDo = ($upgradeResult.Output + $upgradeResult.Error) -match 'No available upgrade|No newer package versions|No installed package found matching input criteria'
+        if ($upgradeResult.Success) {
+            Write-Ok 'All WinGet-managed application updates completed'
+            $actions.Add([pscustomobject]@{ Name='all installed packages'; Success=$true; Deferred=$false; ExitCode=$upgradeResult.ExitCode }) | Out-Null
+        } elseif ($nothingToDo) {
+            Write-Ok 'All WinGet-managed applications are already current'
+            $actions.Add([pscustomobject]@{ Name='all installed packages'; Success=$true; Deferred=$false; ExitCode=$upgradeResult.ExitCode }) | Out-Null
         } else {
-            $actions.Add([pscustomobject]@{ Name='upgrade discovery'; Success=$false; Deferred=$false; ExitCode=$discovery.ExitCode }) | Out-Null
-            Write-Err ('WinGet upgrade discovery failed: ' + $discovery.Error)
+            $detail = (($upgradeResult.Output + "`n" + $upgradeResult.Error).Trim())
+            Write-Err ('WinGet all-package update failed: ' + $detail)
+            $actions.Add([pscustomobject]@{ Name='all installed packages'; Success=$false; Deferred=$false; ExitCode=$upgradeResult.ExitCode }) | Out-Null
         }
     }
 
@@ -134,7 +105,25 @@ function Update-CommonPackageManagers {
 
     $null = Invoke-IfCommandExists -CommandName 'pnpm' -MissingMessage 'pnpm not found (skipped)' -Action {
         Write-Host '  pnpm found. Updating global packages...' -ForegroundColor Gray
-        $r = Invoke-ExternalCommand -FilePath 'pnpm' -Arguments @('update','-g') -SuccessMessage 'pnpm global packages updated' -FailurePrefix 'pnpm update failed:'
+        $binCheck = Invoke-TimedExternalCommand -FilePath 'pnpm' -Arguments @('bin','-g') -TimeoutSeconds 60 -Activity 'pnpm global directory check'
+        if (-not $binCheck.Success -and ($binCheck.Output + $binCheck.Error) -match 'global bin directory.+not in PATH') {
+            Write-Info 'pnpm global directory is not configured for this shell; running pnpm setup once.'
+            $setup = Invoke-TimedExternalCommand -FilePath 'pnpm' -Arguments @('setup') -TimeoutSeconds 120 -Activity 'pnpm setup'
+            if ($setup.Success) {
+                $env:PNPM_HOME = [Environment]::GetEnvironmentVariable('PNPM_HOME','User')
+                $machinePath = [Environment]::GetEnvironmentVariable('Path','Machine')
+                $userPath = [Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('Path','User'))
+                $env:Path = $machinePath + ';' + $userPath
+                $binCheck = Invoke-TimedExternalCommand -FilePath 'pnpm' -Arguments @('bin','-g') -TimeoutSeconds 60 -Activity 'pnpm global directory recheck'
+            }
+        }
+        if (-not $binCheck.Success) {
+            $detail = (($binCheck.Output + "`n" + $binCheck.Error).Trim())
+            Write-Err ('pnpm configuration failed: ' + $detail)
+            $actions.Add([pscustomobject]@{ Name='pnpm'; Success=$false; ExitCode=$binCheck.ExitCode }) | Out-Null
+            return
+        }
+        $r = Invoke-ExternalCommand -FilePath 'pnpm' -Arguments @('update','-g') -SuccessMessage 'pnpm global packages updated' -FailurePrefix 'pnpm update failed:' -RetryOnlyTransient
         $actions.Add([pscustomobject]@{ Name='pnpm'; Success=$r.Success; ExitCode=$r.ExitCode }) | Out-Null
     }
 

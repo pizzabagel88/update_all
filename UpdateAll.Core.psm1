@@ -47,7 +47,7 @@ function ConvertFrom-WingetUpgradeOutput {
         $match = [regex]::Match($line, '^(.+?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$')
         $id = $match.Groups[2].Value
         $source = $match.Groups[5].Value
-        if (-not $match.Success -or $id -notmatch '^(?:[A-Za-z0-9_-]+\.[A-Za-z0-9._+-]+|[A-Z0-9]{12,})$') {
+        if (-not $match.Success -or $id -notmatch '^(?:[A-Za-z0-9_+-]+\.[A-Za-z0-9._+-]+|[A-Z0-9]{12,})$') {
             if ($line -match '^\s*\d+\s') { break }
             throw "Unrecognized WinGet row: $line"
         }

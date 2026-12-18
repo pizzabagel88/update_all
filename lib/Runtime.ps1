@@ -245,11 +245,12 @@ function Invoke-ExternalCommand {
         [string[]]$Arguments,
         [string]$SuccessMessage,
         [string]$FailurePrefix,
-        [switch]$AllowNonZero
+        [switch]$AllowNonZero,
+        [switch]$RetryOnlyTransient
     )
 
     try {
-        $commandResult = Invoke-CommandWithRetry -FilePath $FilePath -Arguments $Arguments -MaxAttempts $NetworkRetryCount
+        $commandResult = Invoke-CommandWithRetry -FilePath $FilePath -Arguments $Arguments -MaxAttempts $NetworkRetryCount -RetryOnlyTransient:$RetryOnlyTransient
         if ($commandResult.Output) { Write-Host $commandResult.Output }
         $exitCode = $commandResult.ExitCode
 

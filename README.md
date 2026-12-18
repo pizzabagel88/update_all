@@ -8,6 +8,7 @@ Version 4.2.0 adds concurrent run-boundary snapshots, dependency-safe Python upd
 
 Automatically updates:
 - **WinGet** - Windows Package Manager sources and all packages
+- **Desktop Apps** - Explicit update coverage for Devin, Antigravity IDE, Perplexity, Claude, and Bambu Studio
 - **Python** - pip and all outdated packages
 - **Windows Update** - Windows and Microsoft updates including drivers
 - **Chocolatey** - All packages
@@ -132,7 +133,9 @@ When multiple Python installations are present, the script reports the exact int
 
 The batch launcher forwards all supplied parameters and preserves the updater's exit code. PowerShell controls the single end-of-run pause; use `UpdateAll.bat -NoPause` for automation. It uses Windows PowerShell 5.1 and reports privilege limitations through the script's preflight checks.
 
-WinGet discovery uses the installed `Microsoft.WinGet.Client` module when available. It does not install that module automatically. If structured discovery is unavailable, it parses the CLI upgrade table after its separator, preserves each package's source, and rejects malformed or truncated identities. Discovery errors are included in the section result.
+Read-only WinGet discovery uses the installed `Microsoft.WinGet.Client` module when available. It does not install that module automatically. If structured discovery is unavailable, it parses the CLI upgrade table after its separator, preserves each package's source, and rejects malformed or truncated identities. The update phase does not depend on that text table: it uses WinGet's native all-installed-packages operation so long IDs and newly installed applications are handled automatically.
+
+Installed applications are discovered dynamically. Every upgrade offered by WinGet is applied individually, regardless of whether the app existed when this script was written. This automatically covers apps such as Devin, Antigravity IDE, Claude, and Bambu Studio when their publishers expose updates through WinGet. The Microsoft Store phase requests a system-wide update scan for every installed Store/MSIX app, which covers apps such as Perplexity without hardcoded package names. Apps whose publishers provide neither a WinGet/Store package nor a supported package-manager or self-update interface cannot be updated safely by a generic script.
 
 ### Select a Python environment
 ```powershell
@@ -155,6 +158,8 @@ Package-changing phases record before/after inventories in `package-versions-{ti
 Progress numbers are calculated from the selected update steps: `[1/N]` through `[N/N]`. Preflight, version snapshots, summary, and usage hints are unnumbered. Modes, categories, skip switches, and resumed steps change the total automatically.
 
 Python validation compares each candidate with the existing dependency issues. An unrelated pre-existing conflict no longer triggers repeated rollbacks. Package upgrades and rollbacks use `--no-deps`, so a candidate needing coordinated dependency upgrades is deferred and reported. Rollbacks are validated before proceeding. Full pip errors are logged, and only recognized transient connection failures are retried. Existing dependency conflicts and `~` distribution remnants are reported with details; they are not silently removed or repaired.
+
+If pnpm is installed but its configured global bin directory is missing from the current process PATH, the updater runs `pnpm setup` once, refreshes the process environment, verifies `pnpm bin -g`, and then continues. Deterministic pnpm configuration errors are reported immediately instead of being retried as network failures.
 
 ## Requirements
 

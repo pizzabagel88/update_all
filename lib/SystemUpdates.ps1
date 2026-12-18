@@ -78,12 +78,13 @@ function Update-MicrosoftStoreApps {
     Write-Section 'Checking Microsoft Store source and app coverage...'
 
     if ($AuditOnly) {
-        Write-Info 'AuditOnly enabled. Would list winget sources.'
-        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Audit' -Details 'Would list winget sources'
+        Write-Info 'AuditOnly enabled. Would verify WinGet sources and request a Microsoft Store update scan.'
+        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Audit' -Details 'Would verify sources and request a Store update scan'
         return
     }
 
     $commandPresent = $false
+    $sourceSucceeded = $false
     if ($script:Capabilities.ContainsKey('winget') -and $script:Capabilities['winget']) {
         $commandPresent = $true
         try {
@@ -91,17 +92,33 @@ function Update-MicrosoftStoreApps {
             $sourceResult = Invoke-TimedExternalCommand -FilePath 'winget' -Arguments @('source','list')
             if (-not $sourceResult.Success) { throw ('winget source list failed: ' + $sourceResult.Error) }
             Write-Ok 'winget source list completed'
-            Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Success' -Details 'winget source list completed'
+            $sourceSucceeded = $true
         } catch {
             Write-Err ('winget source list failed: ' + $_)
-            Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Failed' -Details $_.ToString()
         }
     } else {
         Write-Host '  winget not found (skipped)' -ForegroundColor Gray
     }
 
-    if (-not $commandPresent) {
-        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Skipped' -Details 'winget not installed'
+    $storeScanSucceeded = $false
+    try {
+        Write-Host '  Requesting updates for all Microsoft Store apps...' -ForegroundColor Gray
+        $manager = Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -ErrorAction Stop | Select-Object -First 1
+        if (-not $manager) { throw 'Microsoft Store app-management service is unavailable.' }
+        $scan = Invoke-CimMethod -InputObject $manager -MethodName 'UpdateScanMethod' -ErrorAction Stop
+        if ($null -ne $scan.ReturnValue -and $scan.ReturnValue -ne 0) { throw "Store update scan returned $($scan.ReturnValue)." }
+        $storeScanSucceeded = $true
+        Write-Ok 'Microsoft Store update scan requested for every installed Store app'
+    } catch {
+        Write-ExpectedWarn ('Microsoft Store update scan could not be requested: ' + $_.Exception.Message)
+    }
+
+    if ($sourceSucceeded -and $storeScanSucceeded) {
+        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'Success' -Details 'Sources verified; update scan requested for all Store apps'
+    } elseif ($commandPresent -or $storeScanSucceeded) {
+        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'ExpectedLimit' -Details 'One coverage check was unavailable; WinGet package updates continue separately'
+    } else {
+        Add-SectionResult -Name 'Microsoft Store Coverage' -Status 'ExpectedLimit' -Details 'WinGet and Store update scan unavailable'
     }
 }
 
